@@ -1,7 +1,8 @@
-"""Zero-dependency, thread-per-request Stdio MCP Server for Agent Hub v0.5 (3-tool lean surface)."""
+"""Zero-dependency, thread-per-request Stdio MCP Server for Agent Hub v0.8 (3-tool lean surface)."""
 
 from __future__ import annotations
 
+import fcntl
 import json
 import os
 import subprocess
@@ -12,12 +13,13 @@ import urllib.request
 from pathlib import Path
 from typing import Any, Dict, List
 
-from . import AGENT_META, AGENT_ORDER, DEFAULT_HOST, DEFAULT_PORT, VERSION, get_agent_meta, get_agent_order, resolve_python
+from . import AGENT_META, AGENT_ORDER, DEFAULT_HOST, DEFAULT_PORT, VERSION, data_dir, get_agent_meta, get_agent_order, resolve_python
 from .adapters import get_agent_models_info, normalize_model_spec
 from .db import clear_cooldown, get_run, init_db, list_budgets, list_runs, update_budget
 from .longrun import pause_run, resume_run, steer_run
 from .orchestrator import cancel_run, start_followup, start_run, wait_for_runs
 from .telemetry import compute_agent_quota, get_overview
+from .watchdog import list_watchdog_payload
 
 PROTOCOL_VERSIONS = ["2025-03-26", "2024-11-05"]
 MAX_MCP_WAIT_SEC = 110
@@ -34,9 +36,11 @@ def _get_tools() -> List[Dict[str, Any]]:
                 "properties": {
                     "action": {
                         "type": "string",
-                        "enum": ["overview", "set_model", "set_dormant", "set_quota_preset", "clear_cooldown", "open_studio"],
+                        "enum": ["overview", "watchdog", "set_model", "set_dormant", "set_quota_preset", "clear_cooldown", "open_studio"],
                         "default": "overview",
                     },
+                    "project_path": {"type": "string", "description": "action=watchdog 时按项目工作区过滤交接单"},
+                    "conversation_id": {"type": "string", "description": "action=watchdog 时按会话 ID 精准查询"},
                     "agent_id": {"type": "string", "enum": order},
                     "model": {"type": "string", "description": "模型 ID 或规格（如 claude-sonnet-4-6、GLM-5.3）"},
                     "effort": {"type": "string", "description": "思考/推理强度（如 low/medium/high/max）"},
@@ -187,19 +191,36 @@ def _ensure_studio_running(launch_app: bool = False) -> Dict[str, Any]:
         launched_app = True
 
     if not running:
-        py = resolve_python()
-        pkg_parent = str(Path(__file__).resolve().parent.parent)
-        env = dict(os.environ)
-        env["PYTHONPATH"] = pkg_parent + (":" + env["PYTHONPATH"] if env.get("PYTHONPATH") else "")
-        subprocess.Popen(
-            [py, "-m", "hub", "serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)],
-            stdin=subprocess.DEVNULL,
-            stdout=subprocess.DEVNULL,
-            stderr=subprocess.DEVNULL,
-            env=env,
-            start_new_session=True,
-        )
-        started_daemon = True
+        lock_path = data_dir() / "studio-launch.lock"
+        lock_fd = None
+        try:
+            lock_fd = open(lock_path, "a+")
+            fcntl.flock(lock_fd.fileno(), fcntl.LOCK_EX)
+            running = _check_studio_health(url)
+            if not running:
+                py = resolve_python()
+                pkg_parent = str(Path(__file__).resolve().parent.parent)
+                env = dict(os.environ)
+                env["PYTHONPATH"] = pkg_parent
+                subprocess.Popen(
+                    [py, "-s", "-m", "hub", "serve", "--host", DEFAULT_HOST, "--port", str(DEFAULT_PORT)],
+                    stdin=subprocess.DEVNULL,
+                    stdout=subprocess.DEVNULL,
+                    stderr=subprocess.DEVNULL,
+                    env=env,
+                    start_new_session=True,
+                )
+                started_daemon = True
+        finally:
+            if lock_fd is not None:
+                try:
+                    fcntl.flock(lock_fd.fileno(), fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                try:
+                    lock_fd.close()
+                except OSError:
+                    pass
 
     return {
         "url": url,
@@ -268,6 +289,34 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> str:
         action = str(args.get("action") or "overview")
         if action == "overview":
             return _fmt_overview_markdown(get_overview(force=bool(args.get("force", False))))
+
+        if action == "watchdog":
+            proj_filter = str(args.get("project_path") or "").strip() or None
+            cid_filter = str(args.get("conversation_id") or "").strip() or None
+            data = list_watchdog_payload(workspace_path=proj_filter, refresh=bool(args.get("force", False)))
+            sessions = data.get("sessions") or []
+            if cid_filter:
+                sessions = [s for s in sessions if s.get("conversation_id") == cid_filter or str(s.get("conversation_id") or "").startswith(cid_filter)]
+            cfg = data.get("config") or {}
+            lines = [
+                f"## Antigravity 上下文看门狗（压缩引擎: `{cfg.get('compressor_agent', 'zcode')}`"
+                + (f" / `{cfg['compressor_model']}`" if cfg.get("compressor_model") else "")
+                + "）",
+                f"- 命中会话：{len(sessions)} | 红灯：{data['summary']['redCount']} | 黄灯：{data['summary']['yellowCount']}",
+            ]
+            if not sessions:
+                lines.append("- 当前项目下暂无已跟踪的顶层会话。")
+            for s in sessions[:12]:
+                icon = "🔴" if s["alert_level"] == "red" else ("🟡" if s["alert_level"] == "yellow" else "🟢")
+                tok_k = f"{int(s.get('context_tokens') or 0) // 1000}K"
+                ho_state = f"已就绪 (`{s['handoff_path']}`)" if s.get("handoff_ready") else ("短会话免压" if s.get("skip_auto_compress") else s.get("compress_status"))
+                chain = f" | 接力第{s.get('chain_depth', 1)}窗(续自 `{str(s.get('parent_conv_id'))[:8]}`)" if s.get("parent_conv_id") else ""
+                lines.append(
+                    f"- {icon} **{s.get('title') or s['conversation_id'][:8]}** (`{s['conversation_id']}`) "
+                    f"| 项目: `{s.get('project_name')}` | {tok_k} tokens | 均耗 {s.get('avg_latency_sec', 0)}s "
+                    f"| 交接单: {ho_state}{chain}"
+                )
+            return "\n".join(lines)
 
         if action == "open_studio":
             info = _ensure_studio_running(launch_app=bool(args.get("launch_app", False)))

@@ -1,0 +1,35 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  verify:
+    runs-on: macos-14
+    env:
+      AGENTHUB_DISABLE_WATCHDOG: "1"
+      AGENTHUB_DISABLE_OSASCRIPT: "1"
+      AGENTHUB_DISABLE_OPEN_APP: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Toolchain versions
+        run: |
+          python3 --version
+          swift --version
+
+      - name: Generate provider registry
+        run: python3 scripts/generate-provider-registry.py
+
+      - name: Build Swift app and run golden fixture tests
+        run: ./build.sh --run --golden-test tests/fixtures/golden
+
+      - name: Validate declarative provider manifests
+        run: python3 -m hub provider validate
+
+      - name: Run Python unit, security, and integration tests
+        run: python3 scripts/test-hub.py

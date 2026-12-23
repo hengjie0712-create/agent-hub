@@ -1,9 +1,24 @@
-/* Agent Hub v0.6 API client, SSE event stream, and adaptive short-poll compensator */
+/* Agent Hub v0.8 API client, SSE event stream, and adaptive short-poll compensator */
 window.AgentHubAPI = (function () {
+  function getAuthToken() {
+    try {
+      return document.querySelector('meta[name="agenthub-token"]')?.getAttribute('content') || '';
+    } catch (_) {
+      return '';
+    }
+  }
+
   async function request(url, opts) {
+    const options = opts || {};
+    const token = getAuthToken();
+    const headers = {
+      'Content-Type': 'application/json',
+      ...(token ? { 'X-AgentHub-Token': token } : {}),
+      ...(options.headers || {})
+    };
     const res = await fetch(url, {
-      headers: { 'Content-Type': 'application/json' },
-      ...(opts || {})
+      ...options,
+      headers
     });
     const data = await res.json().catch(() => ({}));
     if (!res.ok) throw new Error(data.error || ('HTTP ' + res.status));
@@ -18,7 +33,9 @@ window.AgentHubAPI = (function () {
     if (state.sse) {
       try { state.sse.close(); } catch (_) {}
     }
-    const es = new EventSource('/api/events');
+    const tok = getAuthToken();
+    const sseUrl = tok ? ('/api/events?token=' + encodeURIComponent(tok)) : '/api/events';
+    const es = new EventSource(sseUrl);
     state.sse = es;
 
     es.addEventListener('hello', () => handlers.onState(true));
@@ -36,6 +53,21 @@ window.AgentHubAPI = (function () {
       let payload = {};
       try { payload = JSON.parse(e.data || '{}'); } catch (_) {}
       handlers.onStepProgress(payload);
+    });
+    es.addEventListener('watchdog_update', e => {
+      let payload = {};
+      try { payload = JSON.parse(e.data || '{}'); } catch (_) {}
+      if (handlers.onWatchdogUpdate) handlers.onWatchdogUpdate(payload);
+    });
+    es.addEventListener('watchdog_alert', e => {
+      let payload = {};
+      try { payload = JSON.parse(e.data || '{}'); } catch (_) {}
+      if (handlers.onWatchdogAlert) handlers.onWatchdogAlert(payload);
+    });
+    es.addEventListener('handoff_ready', e => {
+      let payload = {};
+      try { payload = JSON.parse(e.data || '{}'); } catch (_) {}
+      if (handlers.onHandoffReady) handlers.onHandoffReady(payload);
     });
     return es;
   }

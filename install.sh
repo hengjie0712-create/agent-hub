@@ -1,6 +1,6 @@
 #!/bin/sh
-# One-command public installer for Agent Hub v0.7 (macOS).
-# Builds & installs /Applications/AgentHub.app, writes ~/.local/bin/agenthub,
+# One-command public installer for Agent Hub v0.8 (macOS).
+# Builds & installs /Applications/AgentHub.app, writes ~/.local/bin/agenthub atomically,
 # syncs the Antigravity plugin, and runs `agenthub doctor`.
 set -eu
 ROOT="$(cd "$(dirname "$0")" && pwd)"
@@ -15,7 +15,9 @@ AGENTHUB_INSTALL_BACKGROUND="${AGENTHUB_INSTALL_BACKGROUND:-1}" ./build.sh --ins
 
 echo "[2/4] Writing dynamic CLI launcher -> ${LAUNCHER}..."
 mkdir -p "$LAUNCHER_DIR"
-cat > "$LAUNCHER" <<'EOF'
+TMP_LAUNCHER="$(mktemp "${LAUNCHER_DIR}/.agenthub.XXXXXX")"
+trap 'rm -f "$TMP_LAUNCHER"' EXIT
+cat > "$TMP_LAUNCHER" <<'EOF'
 #!/bin/sh
 set -eu
 HUB_HOME="${AGENTHUB_HOME:-${AGENTHUB_INSTALL_DIR:-/Applications}/AgentHub.app/Contents/Resources}"
@@ -50,15 +52,13 @@ if [ -z "$PYTHON" ]; then
   exit 1
 fi
 
-if [ -n "${PYTHONPATH:-}" ]; then
-  export PYTHONPATH="$HUB_HOME:$PYTHONPATH"
-else
-  export PYTHONPATH="$HUB_HOME"
-fi
+export PYTHONPATH="$HUB_HOME"
 export AGENTHUB_BIN="${AGENTHUB_BIN:-${AGENTHUB_INSTALL_DIR:-/Applications}/AgentHub.app/Contents/MacOS/AgentHub}"
-exec "$PYTHON" -m hub "$@"
+exec "$PYTHON" -s -m hub "$@"
 EOF
-chmod 0755 "$LAUNCHER"
+chmod 0755 "$TMP_LAUNCHER"
+mv "$TMP_LAUNCHER" "$LAUNCHER"
+trap - EXIT
 
 echo "[3/4] Installing Antigravity plugin..."
 if [ -x "$ROOT/scripts/install-plugin.sh" ]; then
@@ -68,10 +68,13 @@ else
 fi
 
 echo "[4/4] Running onboarding diagnostics..."
-"$LAUNCHER" doctor || true
+"$LAUNCHER" doctor
 
 echo ""
-echo "Agent Hub v0.7 installed:"
+echo "Agent Hub v0.8 installed:"
 echo "  App:      $INSTALL_APP"
 echo "  CLI:      $LAUNCHER"
 echo "  Tip:      Ensure $LAUNCHER_DIR is on your PATH, then run 'agenthub doctor'."
+if pgrep -f 'hub\.mcp_server' >/dev/null 2>&1; then
+  echo "  Note:     Running hub.mcp_server detected. Reload Antigravity MCP (or restart Antigravity) to pick up updated tool schemas."
+fi

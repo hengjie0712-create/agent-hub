@@ -89,6 +89,7 @@ def start_db_tailer(
     *,
     poll_interval: float = 0.4,
     exclude_pid: Optional[int] = None,
+    ready_event: Optional[threading.Event] = None,
 ) -> threading.Thread:
     """Starts a daemon thread tailing SQLite `events` written by other processes (MCP/CLI/_worker)."""
     my_pid = os.getpid() if exclude_pid is None else exclude_pid
@@ -101,23 +102,22 @@ def start_db_tailer(
             cursor = _db.latest_event_seq()
         except Exception:
             cursor = 0
+        if ready_event is not None:
+            ready_event.set()
         while not stop.is_set():
             try:
-                rows = _db.read_events_since(cursor, limit=100, exclude_pid=my_pid)
+                rows = _db.read_events_since(cursor, limit=100, exclude_pid=None)
                 for row in rows:
                     seq = int(row.get("seq") or 0)
                     if seq > cursor:
                         cursor = seq
-                    dispatch_local(
-                        str(row.get("event") or "message"),
-                        row.get("data") or {},
-                        seq=seq,
-                        ts=row.get("ts"),
-                    )
-                if not rows:
-                    latest = _db.latest_event_seq()
-                    if latest > cursor:
-                        cursor = latest
+                    if int(row.get("origin_pid") or -1) != my_pid:
+                        dispatch_local(
+                            str(row.get("event") or "message"),
+                            row.get("data") or {},
+                            seq=seq,
+                            ts=row.get("ts"),
+                        )
             except Exception:
                 pass
             stop.wait(interval)

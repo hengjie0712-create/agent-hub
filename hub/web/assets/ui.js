@@ -141,11 +141,17 @@ window.AgentHubUI = (function () {
     const quickBtn = (tier === 'active' || tier === 'dormant')
       ? `<button class="quick-long-btn" title="向它派发长任务" onclick="event.stopPropagation();window.AgentHubApp.openLauncher('${esc(a.id)}', 'long')">⚡</button>`
       : '';
+    let wdBadge = '';
+    if (tier === 'core' && state.watchdog?.summary) {
+      const ws = state.watchdog.summary;
+      if (ws.redCount > 0) wdBadge = `<span class="wd-mini-badge red" title="Antigravity 红灯窗口数">红 ${ws.redCount}</span>`;
+      else if (ws.yellowCount > 0) wdBadge = `<span class="wd-mini-badge yellow" title="Antigravity 黄灯窗口数">黄 ${ws.yellowCount}</span>`;
+    }
     return `<div class="agent-row ${selected ? 'selected' : ''} ${tier === 'uninstalled' ? 'uninstalled' : ''}" onclick="window.AgentHubApp.selectAgent('${esc(a.id)}')">
       <div class="agent-row-top">
         ${renderAgentIcon(a.id, 25)}
         <div class="agent-row-info">
-          <div class="agent-row-name">${esc(a.name)}${a.running ? ' <span class="gui-dot" title="桌面端运行中"></span>' : ''}</div>
+          <div class="agent-row-name">${esc(a.name)}${a.running ? ' <span class="gui-dot" title="桌面端运行中"></span>' : ''}${wdBadge}</div>
           <div class="agent-row-role">${esc(roleTxt)}</div>
         </div>
         ${quickBtn}
@@ -209,15 +215,155 @@ window.AgentHubUI = (function () {
     document.getElementById('tab-count-members').textContent = memberCount ? String(memberCount) : '';
   }
 
+  function renderWatchdogSection(state) {
+    const wd = state.watchdog;
+    if (!wd) return '';
+    const cfg = wd.config || {};
+    const sum = wd.summary || {};
+    const allSessions = Array.isArray(wd.sessions) ? wd.sessions : [];
+    const projects = Array.isArray(wd.projects) ? wd.projects : [];
+    const projFilter = state.watchdogProjectFilter || 'all';
+    const showIdle = Boolean(state.watchdogShowIdle);
+
+    const compLabel = cfg.compressor_agent === 'auto'
+      ? 'auto（优先 ZCode）'
+      : `${cfg.compressor_agent || 'zcode'}${cfg.compressor_model ? ' · ' + cfg.compressor_model : ''}`;
+
+    const filterPills = [
+      `<button class="wd-chip ${projFilter === 'all' ? 'active' : ''}" onclick="window.AgentHubApp.setWatchdogProjectFilter('all')">全部 (${allSessions.length})</button>`
+    ].concat(projects.map(p => {
+      const alertMark = p.red > 0 ? ` 🔴${p.red}` : (p.yellow > 0 ? ` 🟡${p.yellow}` : '');
+      return `<button class="wd-chip ${projFilter === p.slug ? 'active' : ''}" onclick="window.AgentHubApp.setWatchdogProjectFilter('${esc(p.slug)}')">${esc(p.project_name)} (${p.total})${alertMark}</button>`;
+    })).join('');
+
+    const filtered = projFilter === 'all'
+      ? allSessions
+      : allSessions.filter(s => s.project_slug === projFilter);
+
+    const important = filtered.filter(s => s.alert_level !== 'green' || s.is_busy || s.handoff_ready);
+    const idleGreen = filtered.filter(s => s.alert_level === 'green' && !s.is_busy && !s.handoff_ready);
+    const visible = showIdle ? important.concat(idleGreen) : important;
+
+    const redTok = Number(cfg.red_tokens || 350000);
+    const yellowTok = Number(cfg.yellow_tokens || 220000);
+
+    function renderSessionCard(s) {
+      const cid = s.conversation_id;
+      const lvl = s.alert_level || 'green';
+      const tok = Number(s.context_tokens || 0);
+      const pct = Math.min(100, Math.round((tok / Math.max(1, redTok)) * 100));
+      const barCol = lvl === 'red' ? 'var(--err)' : (lvl === 'yellow' ? 'var(--warn)' : 'var(--ok)');
+      const tokStr = tok >= 1000 ? `${Math.round(tok / 1000)}K` : String(tok);
+      const targetStr = `${Math.round(redTok / 1000)}K`;
+      const latTxt = s.inflight_sec > 0
+        ? `在途 ${Math.round(s.inflight_sec)}s`
+        : (s.avg_latency_sec > 0 ? `均耗 ${s.avg_latency_sec}s · 峰 ${s.max_latency_sec}s` : '耗时正常');
+
+      let hoTxt = '';
+      let hoCls = 'idle';
+      const stepLbl = (s.last_compressed_step !== undefined && s.last_compressed_step !== null && s.last_compressed_step >= 0) ? s.last_compressed_step : '—';
+      if (s.compress_status === 'running') { hoTxt = '压缩中…'; hoCls = 'running'; }
+      else if (s.handoff_ready && s.compress_status === 'fallback') { hoTxt = `本地降级 · Step ${stepLbl}`; hoCls = 'warn'; }
+      else if (s.handoff_ready) { hoTxt = `交接就绪 · Step ${stepLbl} · ${s.compressor_used || 'local'}`; hoCls = 'ready'; }
+      else if (s.skip_auto_compress) { hoTxt = '短会话免压'; hoCls = 'idle'; }
+      else if (s.compress_status === 'error') { hoTxt = '压缩异常'; hoCls = 'err'; }
+      else { hoTxt = '待触发'; hoCls = 'idle'; }
+
+      const chainTxt = s.parent_conv_id
+        ? `<span class="wd-chain-tag" title="接力根会话 ${esc(s.chain_root_id)}">接力 #${s.chain_depth} · 续自 ${esc(s.parent_conv_id.slice(0, 8))}</span>`
+        : '';
+
+      const sameProjOptions = allSessions
+        .filter(o => o.conversation_id !== cid && o.project_slug === s.project_slug)
+        .map(o => `<option value="${esc(o.conversation_id)}" ${o.conversation_id === s.parent_conv_id ? 'selected' : ''}>${esc((o.title || o.conversation_id.slice(0, 8)).slice(0, 22))}${o.handoff_ready ? ' ✓' : ''}</option>`)
+        .join('');
+
+      const linkSelect = sameProjOptions
+        ? `<select class="wd-link-sel" title="关联同项目上游窗口（形成接力链）" onchange="window.AgentHubApp.linkWatchdogParent('${esc(cid)}', this.value)">
+            <option value="">独立任务</option>${sameProjOptions}
+          </select>`
+        : '';
+
+      const reasonLine = (s.alert_reasons && s.alert_reasons.length)
+        ? `<div class="wd-reason ${lvl}">${esc(s.alert_reasons[0])}</div>`
+        : '';
+
+      const muteBtn = s.muted_active
+        ? `<button class="btn btn-xs" onclick="window.AgentHubApp.muteWatchdogSession('${esc(cid)}', true)">取消静音</button>`
+        : `<button class="btn btn-xs" onclick="window.AgentHubApp.muteWatchdogSession('${esc(cid)}', false)">静音2h</button>`;
+
+      return `<div class="wd-card ${esc(lvl)}">
+        <div class="wd-card-top">
+          <div class="wd-card-title-wrap">
+            <span class="wd-light ${esc(lvl)}"></span>
+            <span class="wd-title" title="${esc(s.title)}">${esc(s.title || cid.slice(0, 8))}</span>
+            <span class="wd-proj-tag">${esc(s.project_name || '未归类')}</span>
+            ${chainTxt}
+            ${s.is_busy ? '<span class="wd-busy-tag">活跃中</span>' : ''}
+            ${s.muted_active ? '<span class="wd-muted-tag">已静音</span>' : ''}
+          </div>
+          <span class="wd-ho-badge ${hoCls}">${esc(hoTxt)}</span>
+        </div>
+        <div class="wd-meter-row">
+          <div class="wd-meter-bg"><div class="wd-meter-fg" style="width:${pct}%;background:${barCol}"></div></div>
+          <span class="wd-meter-txt">${esc(tokStr)} / ${esc(targetStr)} tok · ${esc(latTxt)}</span>
+        </div>
+        ${reasonLine}
+        <div class="wd-card-actions">
+          <div class="wd-link-wrap">${linkSelect}</div>
+          <div class="wd-btn-group">
+            ${muteBtn}
+            <button class="btn btn-xs" onclick="window.AgentHubApp.triggerWatchdogCompress('${esc(cid)}')">${s.handoff_ready ? '更新压缩' : '立即压缩'}</button>
+            <button class="btn btn-xs" onclick="window.AgentHubApp.openHandoffModal('${esc(cid)}')">预览</button>
+            <button class="btn btn-accent btn-xs" onclick="window.AgentHubApp.launchHandoff('${esc(cid)}')">一键交接</button>
+          </div>
+        </div>
+      </div>`;
+    }
+
+    const cardsHtml = visible.length
+      ? visible.map(renderSessionCard).join('')
+      : `<div class="wd-empty">${filtered.length ? '当前筛选下没有预警或活跃窗口' : '暂未检测到 72h 内的 Antigravity 顶层会话'}</div>`;
+
+    const idleToggle = idleGreen.length
+      ? `<button class="link-btn" onclick="window.AgentHubApp.toggleWatchdogIdle()">${showIdle ? '收起绿灯空闲窗口' : `展开 ${idleGreen.length} 个绿灯空闲窗口`}</button>`
+      : '';
+
+    const statusBadge = sum.redCount > 0
+      ? `<span class="pill cooldown">红灯 ${sum.redCount}</span>`
+      : (sum.yellowCount > 0 ? `<span class="pill budget_warn">黄灯 ${sum.yellowCount}</span>` : `<span class="pill ready">水位健康</span>`);
+
+    return `<section class="wd-section">
+      <div class="wd-head">
+        <div class="wd-head-left">
+          <span class="card-kicker" style="margin:0">CONTEXT SIDECAR</span>
+          <span class="wd-head-title">Antigravity 上下文看门狗</span>
+          ${statusBadge}
+          <span class="lane-tag" title="可在设置中切换任意已安装 CLI 与模型">压缩引擎: ${esc(compLabel)}</span>
+        </div>
+        <div class="wd-head-right">
+          <button class="btn btn-xs" onclick="window.AgentHubApp.scanWatchdogNow()">立即扫描</button>
+          <button class="btn btn-xs" onclick="window.AgentHubApp.openWatchdogConfig()">⚙ 设置</button>
+        </div>
+      </div>
+      <div class="wd-tip">💡 傻瓜续接：打开同项目新窗口后直接输入 <code>/handoff</code> 或「接着上次做」即可零复制续接；在旧窗口说「帮我交接开新窗」可自动建窗。</div>
+      <div class="wd-filters">${filterPills}</div>
+      <div class="wd-list">${cardsHtml}</div>
+      ${idleToggle ? `<div class="wd-foot">${idleToggle}<span class="muted" style="font-size:11px">阈值：黄灯 ≥${Math.round(yellowTok / 1000)}K · 红灯 ≥${Math.round(redTok / 1000)}K</span></div>` : ''}
+    </section>`;
+  }
+
   function renderOverviewTab(state) {
     const container = document.getElementById('tab-overview');
     if (!container) return;
     const run = state.currentRun;
     const agents = state.overview?.agents || [];
+    const watchdogHtml = renderWatchdogSection(state);
 
     if (!run) {
       container.innerHTML = `
         <div class="tab-panel">
+          ${watchdogHtml}
           <div class="goal-card">
             <div class="card-kicker">GOAL</div>
             <div class="goal-title">准备就绪，随时派发单任务或长程 Loop</div>
@@ -282,6 +428,7 @@ window.AgentHubUI = (function () {
 
     container.innerHTML = `
       <div class="tab-panel">
+        ${watchdogHtml}
         <div class="goal-card">
           <div class="goal-top">
             <div style="min-width:0;flex:1">

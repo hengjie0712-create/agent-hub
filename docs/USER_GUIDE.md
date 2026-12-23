@@ -1,8 +1,15 @@
-# Agent Hub v0.7.0 使用说明书
+# Agent Hub v0.8.0 使用说明书
 
-> 面向 **macOS 14+ / Antigravity** 开发者的本地多 AI Agent **可观测与受控协同驾驶舱**：一套轻量离线应用，统一纳管国产与全球编码 Agent 舰队、实时配额、消耗节奏、异步 MCP 调度与隔离 Git Worktree 交付闭环。
+> 面向 **macOS 14+ / Antigravity** 开发者的本地多 AI Agent **可观测与受控协同驾驶舱**：一套轻量离线应用，统一纳管国产与全球编码 Agent 舰队、实时配额、消耗节奏、异步 MCP 调度、上下文看门狗交接与隔离 Git Worktree 交付闭环。
 
 ---
+
+### v0.8.0 新增：上下文看门狗 / `/handoff` 交接与本地 API 安全门禁
+- **上下文看门狗 & 增量脱敏交接单**：后台只读增量追踪 Antigravity `transcript.jsonl`（inode + offset），对高水位/高延迟会话按黄灯/红灯滞回告警，并按项目隔离生成 `HANDOFF.md`（支持外置 CLI 压缩与本地规则降级、敏感信息脱敏、接力链追踪）。
+  - CLI：`agenthub watchdog status`、`agenthub watchdog compress <conv_id> [--full]`、`agenthub watchdog handoff <conv_id> --copy --open`
+  - MCP：`agenthub_status(action="watchdog", project_path="<工作区路径>")`（升级后需重载 Antigravity MCP 或重启 Antigravity 以刷新工具 Schema）
+- **本地 HTTP 安全门禁 (`~/.agenthub/auth.token`)**：服务启动时自动生成 `0600` 权限随机 Token，并通过 `<meta name="agenthub-token">` 注入 Cockpit 页面；除 `/api/health`、`/v1/limits`、静态资源与图标外，所有 `/api/*` 请求均需携带 `X-AgentHub-Token`（或 `Authorization: Bearer`；SSE 支持 `?token=`），并严格校验 `Host` / `Origin` / `Sec-Fetch-Site` 及 `POST` 请求的 `Content-Type: application/json`。
+- **SSE `Last-Event-ID` 断点续传**：重连时支持通过 `Last-Event-ID` 请求头或 `?last_event_id=` 参数补发遗漏的 SQLite 事件。
 
 ### v0.7.0 新增：单 Agent 长程任务 / Loop、跨进程 SSE 与 Swarm 四标签页
 - **双模式长跑**：在 Cockpit 点击右上角 **`+ 新建任务 (⌘K)`**（或左侧栏任意 Agent 行悬停 `⚡`），可锁定单个 Agent 选择：
@@ -16,7 +23,7 @@
 
 ## 一、产品定位与核心架构
 
-Agent Hub v0.6.0 采用 **原生 Swift 菜单栏应用 + 零依赖 Python 3.9+ 编排引擎** 的双运行时架构：只读各应用的本地记录，不读取账号凭据、不调用私有计费接口，所有数据与控制台均保留在本机 `127.0.0.1`。
+Agent Hub v0.8.0 采用 **原生 Swift 菜单栏应用 + 零依赖 Python 3.9+ 编排引擎** 的双运行时架构：只读各应用的本地记录，不读取账号凭据、不调用私有计费接口，所有数据与控制台均保留在本机 `127.0.0.1`。
 
 ```mermaid
 flowchart LR

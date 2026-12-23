@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8" />
 <meta name="viewport" content="width=device-width,initial-scale=1" />
-<title>Agent Hub Studio v0.7</title>
+<title>Agent Hub Studio v0.8</title>
 <script>
   try {
     var t = localStorage.getItem('agenthub_theme');
@@ -34,7 +34,7 @@
         <circle cx="389" cy="320" r="30" fill="#FE6A3E"/>
       </svg>
       <span class="brand-title">Agent Hub</span>
-      <span class="brand-ver">v0.7</span>
+      <span class="brand-ver">v0.8</span>
     </div>
     <select class="run-pill-select" id="run-switcher" onchange="window.AgentHubApp.onSelectRunChange(this.value)" title="切换任务">
       <option value="">暂无任务记录</option>
@@ -232,6 +232,85 @@
       <button class="btn btn-danger" onclick="window.AgentHubApp.discardWorktree(null)">丢弃并清理</button>
       <button class="btn" onclick="window.AgentHubApp.mergeWorktree(null, 'squash')">Squash 合并</button>
       <button class="btn btn-primary" onclick="window.AgentHubApp.mergeWorktree(null, 'merge')">合并到主分支</button>
+    </div>
+  </div>
+</div>
+
+<!-- Handoff Preview Modal -->
+<div class="modal-bg" id="handoff-modal" onclick="if(event.target===this)window.AgentHubApp.closeHandoffModal()">
+  <div class="modal modal-wide">
+    <div class="modal-title-row">
+      <h3 id="ho-modal-title">会话交接单</h3>
+      <div style="display:flex;gap:6px;align-items:center">
+        <button class="btn btn-xs" id="ho-btn-prev" style="display:none" onclick="window.AgentHubApp.toggleHandoffPrev()">查看上一版</button>
+        <button class="btn btn-xs" onclick="window.AgentHubApp.closeHandoffModal()">关闭</button>
+      </div>
+    </div>
+    <div class="diff-meta" id="ho-modal-meta"></div>
+    <div class="ho-prompt-box" id="ho-prompt-box"></div>
+    <div class="ho-md-view md-prose" id="ho-md-view"></div>
+    <div class="modal-foot">
+      <button class="btn" onclick="window.AgentHubApp.copyCurrentHandoffPrompt()">复制 2 行指令</button>
+      <button class="btn" onclick="window.AgentHubApp.copyCurrentHandoffFull()">复制全文</button>
+      <button class="btn" onclick="window.AgentHubApp.recompressCurrentHandoff()">重新压缩</button>
+      <button class="btn btn-accent" onclick="window.AgentHubApp.launchCurrentHandoff()">一键交接（切到 Antigravity）</button>
+    </div>
+  </div>
+</div>
+
+<!-- Watchdog Config Modal -->
+<div class="modal-bg" id="watchdog-cfg-modal" onclick="if(event.target===this)window.AgentHubApp.closeWatchdogConfig()">
+  <div class="modal">
+    <div class="modal-title-row">
+      <h3>上下文看门狗与压缩引擎设置</h3>
+      <button class="btn btn-xs" onclick="window.AgentHubApp.closeWatchdogConfig()">关闭</button>
+    </div>
+    <div class="wd-cfg-section">
+      <div class="field-lbl" style="margin-bottom:8px">外置压缩引擎（零消耗 Antigravity 旗舰额度）</div>
+      <div class="insp-controls">
+        <label><span class="field-lbl">压缩 Agent</span>
+          <select class="ctl" id="wc-agent" onchange="window.AgentHubApp.onWatchdogAgentChange()"></select>
+        </label>
+        <label><span class="field-lbl">模型 (Model)</span>
+          <select class="ctl" id="wc-model" onchange="window.AgentHubApp.onWatchdogModelChange()"></select>
+        </label>
+        <label><span class="field-lbl">思考强度 (Effort)</span>
+          <select class="ctl" id="wc-effort"></select>
+        </label>
+      </div>
+    </div>
+    <div class="form-grid">
+      <label><span class="field-lbl">启用看门狗</span>
+        <select class="ctl" id="wc-enabled"><option value="1">开启</option><option value="0">关闭</option></select>
+      </label>
+      <label><span class="field-lbl">后台自动增量压缩</span>
+        <select class="ctl" id="wc-auto-compress"><option value="1">开启</option><option value="0">关闭</option></select>
+      </label>
+      <label><span class="field-lbl">黄灯系统弹窗提醒</span>
+        <select class="ctl" id="wc-notify-yellow"><option value="1">开启（推荐 B）</option><option value="0">关闭（静默）</option></select>
+      </label>
+      <label><span class="field-lbl">红灯系统弹窗提醒</span>
+        <select class="ctl" id="wc-notify-red"><option value="1">开启</option><option value="0">关闭</option></select>
+      </label>
+      <label><span class="field-lbl">黄灯阈值 (Tokens)</span>
+        <input class="ctl" type="number" id="wc-yellow-tok" min="20000" step="10000" />
+      </label>
+      <label><span class="field-lbl">红灯阈值 (Tokens)</span>
+        <input class="ctl" type="number" id="wc-red-tok" min="30000" step="10000" />
+      </label>
+      <label><span class="field-lbl">黄灯均耗 (秒)</span>
+        <input class="ctl" type="number" id="wc-yellow-lat" min="5" max="600" />
+      </label>
+      <label><span class="field-lbl">红灯单步 (秒)</span>
+        <input class="ctl" type="number" id="wc-red-lat" min="10" max="900" />
+      </label>
+      <label class="form-full"><span class="field-lbl">红灯重复提醒冷却 (分钟)</span>
+        <input class="ctl" type="number" id="wc-cooldown" min="1" max="240" />
+      </label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="window.AgentHubApp.closeWatchdogConfig()">取消</button>
+      <button class="btn btn-primary" onclick="window.AgentHubApp.saveWatchdogConfig()">保存设置</button>
     </div>
   </div>
 </div>

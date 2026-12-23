@@ -407,6 +407,39 @@ struct CommandCoreBanner: View {
                     color: QuotaPalette.remainingColor(remainingPercent: q)
                 )
             }
+
+            if let alert = model.watchdogTopAlert, alert.alert_level == "red" || alert.alert_level == "yellow" {
+                let isRed = alert.alert_level == "red"
+                let tint: Color = isRed ? .red : .orange
+                let tokK = Int((alert.context_tokens ?? 0) / 1000)
+                HStack(spacing: 6) {
+                    Circle().fill(tint).frame(width: 7, height: 7)
+                    Text("\(isRed ? "红灯" : "黄灯") \(tokK)K · \((alert.project_name ?? "").isEmpty ? "" : "\(alert.project_name!)/")\(alert.title ?? "")")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(tint)
+                        .lineLimit(1)
+                    Spacer(minLength: 2)
+                    Button("一键交接") {
+                        model.launchHandoff(convId: alert.conversation_id, prompt: alert.handoff_prompt)
+                    }
+                    .buttonStyle(.plain)
+                    .font(.system(size: 9.5, weight: .semibold))
+                    .foregroundStyle(.white)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(Capsule().fill(tint))
+                    if let onOpenStudio {
+                        Button("查看") { onOpenStudio() }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                .padding(.horizontal, 7)
+                .padding(.vertical, 5)
+                .background(RoundedRectangle(cornerRadius: 7).fill(tint.opacity(0.11)))
+                .overlay(RoundedRectangle(cornerRadius: 7).stroke(tint.opacity(0.32), lineWidth: 0.75))
+            }
         }
         .padding(10)
         .background(

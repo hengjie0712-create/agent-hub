@@ -1,6 +1,6 @@
-# Agent Hub
+# Agent Hub (v0.8)
 
-常驻 macOS 菜单栏的应用，统一管理 6 个 AI agent 桌面应用（Qoder CN、WorkBuddy、ZCode、MiniMax Code、Antigravity、ChatGPT · Codex）的会话、运行状态与用量，并能把同一段 prompt 广播给多个 agent。功能、各应用支持程度和代码结构见 README.md。
+常驻 macOS 菜单栏与 Dock 双模应用（Swift 原生遥测/UI + 零依赖 Python 3.9+ 编排引擎），统一纳管 10 个本地 AI Agent Provider（7 个内置：Antigravity、ZCode、WorkBuddy、MiniMax Code、ChatGPT · Codex、Claude Code、Qoder CN；3 个声明式生态：Gemini CLI、Aider、OpenCode，支持 `~/.agenthub/providers/` 热加载），并提供异步 3 工具 MCP、Git Worktree 闭环、长程/Loop 引擎与上下文看门狗/增量交接单。功能、各应用支持程度和代码结构见 README.md 与 docs/USER_GUIDE.md。
 
 ## 构建与验证
 

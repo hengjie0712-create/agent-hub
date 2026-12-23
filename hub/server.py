@@ -2,12 +2,15 @@
 
 from __future__ import annotations
 
+import hmac
 import json
 import mimetypes
 import os
 import plistlib
 import queue
+import secrets
 import subprocess
+import tempfile
 import threading
 import time
 import urllib.parse
@@ -17,11 +20,13 @@ from typing import Any, Dict, List, Optional, Set
 
 from . import AGENT_META, AGENT_ORDER, DEFAULT_HOST, DEFAULT_PORT, VERSION, data_dir, get_agent_meta, get_agent_order, providers
 from .adapters import get_agent_models_info, normalize_model_spec
-from .db import clear_cooldown, get_run, init_db, list_budgets, list_runs, list_worktrees, update_budget
+from .db import clear_cooldown, get_run, init_db, list_budgets, list_runs, list_worktrees, read_events_since, update_budget, update_watchdog_config
 from .events import start_db_tailer, subscribe, unsubscribe
+from .handoff import compress_session, enqueue_compression, launch_handoff_to_antigravity, read_handoff_bundle
 from .longrun import pause_run, resume_run, steer_run
 from .orchestrator import cancel_run, quick_ping, start_followup, start_run
 from .telemetry import compute_agent_quota, get_models_overview, get_overview
+from .watchdog import link_session_parent, list_watchdog_payload, mute_session, poll_once, start_watchdog
 from .worktree import discard_worktree, get_worktree_diff, merge_worktree, prune_worktrees
 
 _WEB_DIR = Path(__file__).resolve().parent / "web"
@@ -200,6 +205,55 @@ def build_limits_payload(*, tier_filter: Optional[str] = None, agent_filter: Opt
     }
 
 
+def auth_token_path() -> Path:
+    return data_dir() / "auth.token"
+
+
+def get_or_create_auth_token() -> str:
+    p = auth_token_path()
+    try:
+        if p.is_file():
+            tok = p.read_text(encoding="utf-8", errors="replace").strip()
+            if len(tok) >= 32:
+                try:
+                    os.chmod(p, 0o600)
+                except OSError:
+                    pass
+                return tok
+    except OSError:
+        pass
+    tok = secrets.token_hex(32)
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".auth_", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(tok + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, str(p))
+    except Exception:
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+        raise
+    return tok
+
+
+def _inject_auth_token_meta(html: str, token: str) -> str:
+    meta_tag = f'<meta name="agenthub-token" content="{token}" />'
+    if 'name="agenthub-token"' in html:
+        return html
+    lines = html.splitlines(keepends=True)
+    for i, ln in enumerate(lines):
+        if 'name="viewport"' in ln:
+            lines.insert(i + 1, meta_tag + "\n")
+            return "".join(lines)
+    if "</head>" in html:
+        return html.replace("</head>", meta_tag + "\n</head>", 1)
+    return meta_tag + "\n" + html
+
+
 def _is_localhost_host(host_header: str) -> bool:
     if not host_header:
         return True
@@ -220,7 +274,17 @@ class HubHTTPServer(ThreadingHTTPServer):
         self._sse_lock = threading.Lock()
         self._sse_queues: Set["queue.Queue[Any]"] = set()
         super().__init__(server_address, RequestHandlerClass)
-        self._event_tailer = start_db_tailer(stop_event=self._sse_stop, poll_interval=0.35)
+        get_or_create_auth_token()
+        self._event_tailer_ready = threading.Event()
+        self._event_tailer = start_db_tailer(
+            stop_event=self._sse_stop,
+            poll_interval=0.35,
+            ready_event=self._event_tailer_ready,
+        )
+        self._event_tailer_ready.wait(timeout=2.0)
+        self._watchdog_thread = None
+        if os.environ.get("AGENTHUB_DISABLE_WATCHDOG") != "1":
+            self._watchdog_thread = start_watchdog(stop_event=self._sse_stop)
 
     def register_sse_queue(self, q: "queue.Queue[Any]") -> None:
         with self._sse_lock:
@@ -281,7 +345,83 @@ class HubHandler(BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(raw)
 
-    def _handle_sse(self) -> None:
+    def _is_allowed_origin(self, origin: str) -> bool:
+        if not origin:
+            return True
+        if origin.strip().lower() == "null":
+            return False
+        try:
+            parsed = urllib.parse.urlparse(origin.strip())
+        except Exception:
+            return False
+        if parsed.scheme not in ("http", "https"):
+            return False
+        host = (parsed.hostname or "").lower()
+        if host not in ("127.0.0.1", "localhost", "::1"):
+            return False
+        if parsed.port is not None:
+            try:
+                server_port = int(self.server.server_address[1])
+            except Exception:
+                server_port = DEFAULT_PORT
+            if parsed.port != server_port:
+                return False
+        return True
+
+    def _check_localhost_and_origin(self) -> bool:
+        if not _is_localhost_host(self.headers.get("Host") or ""):
+            self._send_json({"error": "Forbidden host"}, status=403)
+            return False
+        sec_fetch = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+        if sec_fetch == "cross-site":
+            self._send_json({"error": "Cross-site request blocked"}, status=403)
+            return False
+        origin = (self.headers.get("Origin") or "").strip()
+        if origin and not self._is_allowed_origin(origin):
+            self._send_json({"error": "Forbidden origin"}, status=403)
+            return False
+        return True
+
+    def _extract_supplied_token(
+        self,
+        qs: Optional[Dict[str, List[str]]] = None,
+        allow_query: bool = False,
+    ) -> str:
+        tok = (self.headers.get("X-AgentHub-Token") or "").strip()
+        if tok:
+            return tok
+        auth = (self.headers.get("Authorization") or "").strip()
+        if auth.lower().startswith("bearer "):
+            return auth[7:].strip()
+        if allow_query and qs:
+            return str((qs.get("token") or [""])[0] or "").strip()
+        return ""
+
+    def _require_auth(
+        self,
+        qs: Optional[Dict[str, List[str]]] = None,
+        allow_query: bool = False,
+    ) -> bool:
+        supplied = self._extract_supplied_token(qs=qs, allow_query=allow_query)
+        expected = get_or_create_auth_token()
+        if not supplied or not hmac.compare_digest(supplied, expected):
+            self._send_json({"error": "Unauthorized: missing or invalid X-AgentHub-Token"}, status=401)
+            return False
+        return True
+
+    def _check_json_content_type(self) -> bool:
+        try:
+            length = int(self.headers.get("Content-Length") or "0")
+        except ValueError:
+            length = 0
+        if length > 0:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":
+                self._send_json({"error": "Content-Type must be application/json"}, status=415)
+                return False
+        return True
+
+    def _handle_sse(self, last_event_id: Optional[str] = None) -> None:
         self.send_response(200)
         self.send_header("Content-Type", "text/event-stream; charset=utf-8")
         self.send_header("Cache-Control", "no-cache")
@@ -298,6 +438,29 @@ class HubHandler(BaseHTTPRequestHandler):
         try:
             self.wfile.write(b'event: hello\ndata: {"ok":true}\n\n')
             self.wfile.flush()
+            replayed_max_seq = -1
+            if last_event_id is not None and str(last_event_id).strip() != "":
+                try:
+                    last_id = int(str(last_event_id).strip())
+                except (TypeError, ValueError):
+                    last_id = -1
+                if last_id >= 0:
+                    try:
+                        missed = read_events_since(last_id, limit=100)
+                    except Exception:
+                        missed = []
+                    for row in missed:
+                        seq = int(row.get("seq") or 0)
+                        if seq > replayed_max_seq:
+                            replayed_max_seq = seq
+                        frame = _format_sse_frame({
+                            "id": seq,
+                            "event": row.get("event") or "message",
+                            "data": row.get("data") or {},
+                        })
+                        self.wfile.write(frame)
+                    if missed:
+                        self.wfile.flush()
             last_ping = time.monotonic()
 
             while True:
@@ -317,6 +480,9 @@ class HubHandler(BaseHTTPRequestHandler):
 
                 if evt is None:
                     break
+                eid = evt.get("id")
+                if replayed_max_seq >= 0 and isinstance(eid, int) and eid <= replayed_max_seq:
+                    continue
                 self.wfile.write(_format_sse_frame(evt))
                 self.wfile.flush()
                 last_ping = time.monotonic()
@@ -342,6 +508,8 @@ class HubHandler(BaseHTTPRequestHandler):
             return {}
 
     def do_GET(self) -> None:
+        if not self._check_localhost_and_origin():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         qs = urllib.parse.parse_qs(parsed.query)
@@ -349,7 +517,11 @@ class HubHandler(BaseHTTPRequestHandler):
 
         if path in ("/", "/index.html"):
             if _WEB_INDEX.is_file():
-                self._send_html(_WEB_INDEX.read_text(encoding="utf-8"))
+                html = _inject_auth_token_meta(
+                    _WEB_INDEX.read_text(encoding="utf-8"),
+                    get_or_create_auth_token(),
+                )
+                self._send_html(html)
             else:
                 self._send_html("<h1>Agent Hub Studio UI missing</h1>", status=500)
             return
@@ -382,14 +554,23 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/events":
-            self._handle_sse()
+            if not self._require_auth(qs=qs, allow_query=True):
+                return
+            last_id = self.headers.get("Last-Event-ID")
+            if last_id is None:
+                last_id = (qs.get("last_event_id") or [None])[0]
+            self._handle_sse(last_event_id=last_id)
             return
 
         if path == "/api/overview":
+            if not self._require_auth():
+                return
             self._send_json(get_overview(force=force))
             return
 
         if path == "/api/providers":
+            if not self._require_auth():
+                return
             reg = providers.load_registry(force=force)
             self._send_json({
                 "schemaVersion": providers.SCHEMA_VERSION,
@@ -398,15 +579,14 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/v1/limits":
-            if not _is_localhost_host(self.headers.get("Host") or ""):
-                self._send_json({"error": "Forbidden host"}, status=403)
-                return
             tier_f = qs.get("tier", [None])[0] or None
             agent_f = qs.get("agent", [None])[0] or None
             self._send_json(build_limits_payload(tier_filter=tier_f, agent_filter=agent_f, force=force))
             return
 
         if path == "/api/worktrees":
+            if not self._require_auth():
+                return
             run_f = qs.get("run_id", [None])[0] or None
             status_f = qs.get("status", [None])[0] or None
             proj_f = qs.get("project_path", [None])[0] or None
@@ -414,6 +594,8 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/worktrees/") and path.endswith("/diff"):
+            if not self._require_auth():
+                return
             wt_id = urllib.parse.unquote(path[len("/api/worktrees/") : -len("/diff")]).strip("/")
             try:
                 self._send_json(get_worktree_diff(wt_id))
@@ -422,7 +604,26 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/models":
+            if not self._require_auth():
+                return
             self._send_json(get_models_overview())
+            return
+
+        if path == "/api/watchdog/sessions":
+            if not self._require_auth():
+                return
+            proj_id = qs.get("project_id", [None])[0] or None
+            ws_path = qs.get("workspace_path", [None])[0] or None
+            refresh = (qs.get("refresh", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            self._send_json(list_watchdog_payload(project_id=proj_id, workspace_path=ws_path, refresh=refresh))
+            return
+
+        if path.startswith("/api/watchdog/sessions/") and path.endswith("/handoff"):
+            if not self._require_auth():
+                return
+            cid = urllib.parse.unquote(path[len("/api/watchdog/sessions/") : -len("/handoff")]).strip("/")
+            bundle = read_handoff_bundle(cid)
+            self._send_json(bundle, status=(200 if bundle.get("ok") else 404))
             return
 
         if path.startswith("/api/icon/"):
@@ -440,6 +641,8 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/runs":
+            if not self._require_auth():
+                return
             limit = _safe_int(qs.get("limit", ["30"])[0], default=30, minimum=1, maximum=200)
             proj = qs.get("project_path", [None])[0]
             kind = qs.get("kind", [None])[0]
@@ -447,6 +650,8 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path.startswith("/api/runs/"):
+            if not self._require_auth():
+                return
             rid = urllib.parse.unquote(path[len("/api/runs/") :]).strip("/")
             run = get_run(rid)
             if not run:
@@ -459,11 +664,87 @@ class HubHandler(BaseHTTPRequestHandler):
         self._send_json({"error": "Not found"}, status=404)
 
     def do_POST(self) -> None:
+        if not self._check_localhost_and_origin():
+            return
+        if not self._require_auth():
+            return
+        if not self._check_json_content_type():
+            return
         parsed = urllib.parse.urlparse(self.path)
         path = parsed.path
         body = self._read_json_body()
 
         try:
+            if path == "/api/watchdog/config":
+                cfg_kwargs: Dict[str, Any] = {}
+                for field in (
+                    "enabled", "poll_interval_sec", "yellow_tokens", "red_tokens",
+                    "yellow_avg_latency_sec", "red_step_latency_sec",
+                    "yellow_inflight_sec", "red_inflight_sec",
+                    "auto_compress", "compressor_agent",
+                    "notify_enabled", "notify_yellow", "notify_red", "notify_cooldown_min",
+                ):
+                    if field in body and body.get(field) is not None:
+                        cfg_kwargs[field] = body.get(field)
+                if "compressor_model" in body and body.get("compressor_model") is not None:
+                    raw_m = str(body.get("compressor_model") or "").strip()
+                    agent_sel = str(body.get("compressor_agent") or cfg_kwargs.get("compressor_agent") or "").strip().lower()
+                    if raw_m and agent_sel and agent_sel != "auto" and agent_sel in get_agent_meta():
+                        cfg_kwargs["compressor_model"] = normalize_model_spec(
+                            agent_sel, raw_m, effort=(body.get("compressor_effort") or None)
+                        )
+                    else:
+                        cfg_kwargs["compressor_model"] = raw_m
+                elif "compressor_effort" in body and body.get("compressor_effort") is not None:
+                    pass
+                updated_cfg = update_watchdog_config(**cfg_kwargs)
+                self._send_json({"ok": True, "config": updated_cfg})
+                return
+
+            if path == "/api/watchdog/scan":
+                self._send_json(poll_once())
+                return
+
+            if path.startswith("/api/watchdog/sessions/") and path.endswith("/compress"):
+                cid = urllib.parse.unquote(path[len("/api/watchdog/sessions/") : -len("/compress")]).strip("/")
+                force_full = bool(body.get("force_full", False))
+                run_async = bool(body.get("async", True))
+                if run_async:
+                    enqueue_compression(cid, force_full=force_full, manual=True)
+                    self._send_json({"ok": True, "queued": True, "conversation_id": cid})
+                else:
+                    res = compress_session(cid, force_full=force_full, manual=True)
+                    status_code = 200 if res.get("ok") else (409 if res.get("busy") else 400)
+                    self._send_json(res, status=status_code)
+                return
+
+            if path.startswith("/api/watchdog/sessions/") and path.endswith("/mute"):
+                cid = urllib.parse.unquote(path[len("/api/watchdog/sessions/") : -len("/mute")]).strip("/")
+                res = mute_session(
+                    cid,
+                    minutes=_safe_int(body.get("minutes"), default=120, minimum=1, maximum=1440),
+                    until_checkpoint=bool(body.get("until_checkpoint", False)),
+                    unmute=bool(body.get("unmute", False)),
+                )
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+
+            if path.startswith("/api/watchdog/sessions/") and path.endswith("/link"):
+                cid = urllib.parse.unquote(path[len("/api/watchdog/sessions/") : -len("/link")]).strip("/")
+                res = link_session_parent(cid, str(body.get("parent_conv_id") or ""))
+                self._send_json(res, status=(200 if res.get("ok") else 400))
+                return
+
+            if path.startswith("/api/watchdog/sessions/") and path.endswith("/launch_handoff"):
+                cid = urllib.parse.unquote(path[len("/api/watchdog/sessions/") : -len("/launch_handoff")]).strip("/")
+                res = launch_handoff_to_antigravity(
+                    cid,
+                    open_app=bool(body.get("open_app", True)),
+                    copy_prompt=bool(body.get("copy_prompt", True)),
+                )
+                self._send_json(res, status=(200 if res.get("ok") else 400))
+                return
+
             if path == "/api/worktrees/prune":
                 res = prune_worktrees(
                     project_path=body.get("project_path") or None,

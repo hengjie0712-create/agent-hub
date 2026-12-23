@@ -1,22 +1,75 @@
 {
-  "claude": {
+  "antigravity": {
+    "cacheWrite": 0,
+    "cached": 700,
     "calls": 2,
     "input": 300,
-    "cached": 40,
+    "output": 150,
+    "reasoning": 40,
+    "total": 1150,
+    "windows": []
+  },
+  "claude": {
     "cacheWrite": 10,
+    "cached": 40,
+    "calls": 2,
+    "input": 300,
     "output": 80,
     "reasoning": 0,
     "total": 430,
     "windows": []
   },
   "codex": {
+    "cacheWrite": 50,
+    "cached": 300,
     "calls": 1,
     "input": 150,
-    "cached": 300,
-    "cacheWrite": 50,
     "output": 120,
     "reasoning": 40,
     "total": 620,
-    "windows": [12.0, 35.0]
+    "windows": [
+      12.0,
+      35.0
+    ]
+  },
+  "minimax": {
+    "cacheWrite": 10,
+    "cached": 100,
+    "calls": 2,
+    "input": 300,
+    "output": 150,
+    "reasoning": 30,
+    "total": 560,
+    "windows": []
+  },
+  "qoder": {
+    "cacheWrite": 0,
+    "cached": 0,
+    "calls": 2,
+    "input": 0,
+    "output": 0,
+    "reasoning": 0,
+    "total": 700,
+    "windows": []
+  },
+  "workbuddy": {
+    "cacheWrite": 0,
+    "cached": 200,
+    "calls": 2,
+    "input": 400,
+    "output": 150,
+    "reasoning": 0,
+    "total": 750,
+    "windows": []
+  },
+  "zcode": {
+    "cacheWrite": 50,
+    "cached": 300,
+    "calls": 2,
+    "input": 450,
+    "output": 200,
+    "reasoning": 30,
+    "total": 1000,
+    "windows": []
   }
 }

@@ -7,6 +7,11 @@ window.AgentHubApp = (function () {
 
   const STATE = {
     overview: null,
+    watchdog: null,
+    watchdogProjectFilter: 'all',
+    watchdogShowIdle: false,
+    handoffView: null,
+    handoffShowPrev: false,
     runs: [],
     selectedAgentId: null,
     selectedRunId: null,
@@ -421,6 +426,221 @@ window.AgentHubApp = (function () {
     renderActiveTab();
     return data;
   }
+  async function loadWatchdog(refresh) {
+    try {
+      const data = await API.request(`/api/watchdog/sessions${refresh ? '?refresh=1' : ''}`);
+      STATE.watchdog = data;
+      UI.renderSidebar(STATE);
+      if (STATE.activeTab === 'overview') UI.renderOverviewTab(STATE);
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+  async function scanWatchdogNow() {
+    try {
+      await API.request('/api/watchdog/scan', { method: 'POST', body: '{}' });
+      await loadWatchdog(false);
+      toast('已完成上下文水位扫描');
+    } catch (err) { toast(`扫描失败：${err.message}`); }
+  }
+  function setWatchdogProjectFilter(slug) {
+    STATE.watchdogProjectFilter = slug || 'all';
+    UI.renderOverviewTab(STATE);
+  }
+  function toggleWatchdogIdle() {
+    STATE.watchdogShowIdle = !STATE.watchdogShowIdle;
+    UI.renderOverviewTab(STATE);
+  }
+  async function triggerWatchdogCompress(convId) {
+    try {
+      await API.request(`/api/watchdog/sessions/${encodeURIComponent(convId)}/compress`, {
+        method: 'POST', body: JSON.stringify({ async: true })
+      });
+      toast('已加入后台压缩队列（零阻塞）');
+      await loadWatchdog(false);
+    } catch (err) { toast(`触发压缩失败：${err.message}`); }
+  }
+  async function muteWatchdogSession(convId, unmute) {
+    try {
+      await API.request(`/api/watchdog/sessions/${encodeURIComponent(convId)}/mute`, {
+        method: 'POST', body: JSON.stringify(unmute ? { unmute: true } : { minutes: 120 })
+      });
+      toast(unmute ? '已恢复该窗口提醒' : '已静音 2 小时');
+      await loadWatchdog(false);
+    } catch (err) { toast(`操作失败：${err.message}`); }
+  }
+  async function linkWatchdogParent(convId, parentId) {
+    try {
+      await API.request(`/api/watchdog/sessions/${encodeURIComponent(convId)}/link`, {
+        method: 'POST', body: JSON.stringify({ parent_conv_id: parentId || '' })
+      });
+      toast(parentId ? '已绑定同项目接力链' : '已解除接力关联');
+      await loadWatchdog(false);
+    } catch (err) { toast(`关联失败：${err.message}`); }
+  }
+  async function launchHandoff(convId) {
+    try {
+      const res = await API.request(`/api/watchdog/sessions/${encodeURIComponent(convId)}/launch_handoff`, {
+        method: 'POST', body: JSON.stringify({ open_app: true, copy_prompt: true })
+      });
+      toast(res.tip || '已复制交接指令并切到 Antigravity');
+      await loadWatchdog(false);
+    } catch (err) { toast(`一键交接失败：${err.message}`); }
+  }
+  function _renderHandoffModalContent() {
+    const hv = STATE.handoffView;
+    if (!hv) return;
+    const MD = window.AgentHubMD;
+    const sess = hv.session || {};
+    document.getElementById('ho-modal-title').textContent = `交接单 · ${sess.title || sess.conversation_id?.slice(0, 8) || ''}`;
+    const metaParts = [
+      `项目: ${sess.project_name || '未归类'}`,
+      `水位: ${Math.round(Number(sess.context_tokens || 0) / 1000)}K`,
+      `引擎: ${sess.compressor_used || '尚未生成'}`,
+      `版本: v${sess.handoff_version || 0}`
+    ];
+    if (sess.parent_conv_id) metaParts.push(`接力第 ${sess.chain_depth || 2} 窗`);
+    document.getElementById('ho-modal-meta').textContent = metaParts.join(' · ') + ` · ${hv.handoff_path || ''}`;
+    document.getElementById('ho-prompt-box').textContent = hv.prompt || '';
+    const prevBtn = document.getElementById('ho-btn-prev');
+    if (hv.prev_markdown) {
+      prevBtn.style.display = 'inline-flex';
+      prevBtn.textContent = STATE.handoffShowPrev ? '返回最新版' : '查看上一版';
+    } else {
+      prevBtn.style.display = 'none';
+    }
+    const mdText = STATE.handoffShowPrev ? (hv.prev_markdown || '') : (hv.markdown || '');
+    const viewEl = document.getElementById('ho-md-view');
+    viewEl.innerHTML = mdText
+      ? (MD ? MD.render(mdText) : `<pre>${UI.esc(mdText)}</pre>`)
+      : '<div class="empty">尚未生成交接单，点击下方「重新压缩」立即生成。</div>';
+  }
+  async function openHandoffModal(convId) {
+    try {
+      const data = await API.request(`/api/watchdog/sessions/${encodeURIComponent(convId)}/handoff`);
+      STATE.handoffView = data;
+      STATE.handoffShowPrev = false;
+      _renderHandoffModalContent();
+      document.getElementById('handoff-modal').classList.add('open');
+    } catch (err) { toast(`读取交接单失败：${err.message}`); }
+  }
+  function closeHandoffModal() {
+    document.getElementById('handoff-modal').classList.remove('open');
+    STATE.handoffView = null;
+  }
+  function toggleHandoffPrev() {
+    STATE.handoffShowPrev = !STATE.handoffShowPrev;
+    _renderHandoffModalContent();
+  }
+  function copyCurrentHandoffPrompt() {
+    if (STATE.handoffView?.prompt) copyText(STATE.handoffView.prompt, '交接指令');
+  }
+  function copyCurrentHandoffFull() {
+    const md = STATE.handoffShowPrev ? STATE.handoffView?.prev_markdown : STATE.handoffView?.markdown;
+    if (md) copyText(md, '交接单全文');
+    else toast('当前暂无内容可复制');
+  }
+  async function recompressCurrentHandoff() {
+    const cid = STATE.handoffView?.session?.conversation_id;
+    if (!cid) return;
+    toast('正在后台重新压缩…');
+    try {
+      await API.request(`/api/watchdog/sessions/${encodeURIComponent(cid)}/compress`, {
+        method: 'POST', body: JSON.stringify({ async: false })
+      });
+      await loadWatchdog(false);
+      await openHandoffModal(cid);
+      toast('交接单已更新');
+    } catch (err) { toast(`重新压缩失败：${err.message}`); }
+  }
+  async function launchCurrentHandoff() {
+    const cid = STATE.handoffView?.session?.conversation_id;
+    if (!cid) return;
+    await launchHandoff(cid);
+  }
+  function _populateWatchdogModelSelects(agentId, currentSpec) {
+    const mSel = document.getElementById('wc-model');
+    const eSel = document.getElementById('wc-effort');
+    if (!mSel || !eSel) return;
+    if (!agentId || agentId === 'auto') {
+      mSel.innerHTML = '<option value="">自动选择低耗模型</option>';
+      eSel.innerHTML = '<option value="">默认</option>';
+      mSel.disabled = true;
+      eSel.disabled = true;
+      return;
+    }
+    const a = UI.getAgent(STATE, agentId);
+    mSel.disabled = false;
+    eSel.disabled = false;
+    const rawSpec = String(currentSpec || '');
+    const parts = rawSpec.split('$');
+    const curModel = parts[0] || '';
+    const curEffort = parts[1] || '';
+    const opts = a?.models?.options || [];
+    mSel.innerHTML = '<option value="">CLI 默认模型</option>'
+      + opts.map(o => `<option value="${UI.esc(o.id)}" ${o.id === curModel ? 'selected' : ''}>${UI.esc(o.label || o.id)}</option>`).join('')
+      + (curModel && !opts.some(o => o.id === curModel) ? `<option value="${UI.esc(curModel)}" selected>${UI.esc(curModel)}</option>` : '');
+    eSel.innerHTML = UI.buildEffortOptions(a || { models: { options: [] } }, curModel, curEffort);
+  }
+  function openWatchdogConfig() {
+    const cfg = STATE.watchdog?.config || {};
+    const aSel = document.getElementById('wc-agent');
+    const agents = (STATE.overview?.agents || []).filter(a => a.id !== 'antigravity');
+    const curAgent = cfg.compressor_agent || 'zcode';
+    aSel.innerHTML = `<option value="auto" ${curAgent === 'auto' ? 'selected' : ''}>auto（优先 ZCode）</option>`
+      + agents.map(a => {
+          const tag = !a.cli?.available ? ' (未装)' : (a.cli?.needsSetup ? ' (待登录)' : '');
+          return `<option value="${UI.esc(a.id)}" ${a.id === curAgent ? 'selected' : ''}>${UI.esc(a.name)}${tag}</option>`;
+        }).join('');
+    _populateWatchdogModelSelects(curAgent, cfg.compressor_model || '');
+    document.getElementById('wc-enabled').value = cfg.enabled === false ? '0' : '1';
+    document.getElementById('wc-auto-compress').value = cfg.auto_compress === false ? '0' : '1';
+    document.getElementById('wc-notify-yellow').value = cfg.notify_yellow === false ? '0' : '1';
+    document.getElementById('wc-notify-red').value = cfg.notify_red === false ? '0' : '1';
+    document.getElementById('wc-yellow-tok').value = cfg.yellow_tokens || 220000;
+    document.getElementById('wc-red-tok').value = cfg.red_tokens || 350000;
+    document.getElementById('wc-yellow-lat').value = cfg.yellow_avg_latency_sec || 45;
+    document.getElementById('wc-red-lat').value = cfg.red_step_latency_sec || 90;
+    document.getElementById('wc-cooldown').value = cfg.notify_cooldown_min || 20;
+    document.getElementById('watchdog-cfg-modal').classList.add('open');
+  }
+  function closeWatchdogConfig() {
+    document.getElementById('watchdog-cfg-modal').classList.remove('open');
+  }
+  function onWatchdogAgentChange() {
+    const agentId = document.getElementById('wc-agent').value;
+    _populateWatchdogModelSelects(agentId, '');
+  }
+  function onWatchdogModelChange() {
+    const agentId = document.getElementById('wc-agent').value;
+    const modelId = document.getElementById('wc-model').value;
+    const a = UI.getAgent(STATE, agentId);
+    const eSel = document.getElementById('wc-effort');
+    if (eSel) eSel.innerHTML = UI.buildEffortOptions(a || { models: { options: [] } }, modelId, '');
+  }
+  async function saveWatchdogConfig() {
+    const payload = {
+      compressor_agent: document.getElementById('wc-agent').value,
+      compressor_model: document.getElementById('wc-model').value,
+      compressor_effort: document.getElementById('wc-effort').value || '',
+      enabled: document.getElementById('wc-enabled').value === '1',
+      auto_compress: document.getElementById('wc-auto-compress').value === '1',
+      notify_yellow: document.getElementById('wc-notify-yellow').value === '1',
+      notify_red: document.getElementById('wc-notify-red').value === '1',
+      yellow_tokens: Number(document.getElementById('wc-yellow-tok').value || 220000),
+      red_tokens: Number(document.getElementById('wc-red-tok').value || 350000),
+      yellow_avg_latency_sec: Number(document.getElementById('wc-yellow-lat').value || 45),
+      red_step_latency_sec: Number(document.getElementById('wc-red-lat').value || 90),
+      notify_cooldown_min: Number(document.getElementById('wc-cooldown').value || 20)
+    };
+    try {
+      await API.request('/api/watchdog/config', { method: 'POST', body: JSON.stringify(payload) });
+      closeWatchdogConfig();
+      await loadWatchdog(false);
+      toast('已保存看门狗与压缩引擎设置');
+    } catch (err) { toast(`保存失败：${err.message}`); }
+  }
   async function loadRuns() {
     const data = await API.request('/api/runs?limit=30');
     STATE.runs = data.runs || [];
@@ -439,7 +659,7 @@ window.AgentHubApp = (function () {
     const btn = document.getElementById('btn-refresh');
     if (btn) btn.disabled = true;
     try {
-      const [, runs] = await Promise.all([loadOverview(Boolean(force)), loadRuns()]);
+      const [, runs] = await Promise.all([loadOverview(Boolean(force)), loadRuns(), loadWatchdog(Boolean(force))]);
       const targetId = STATE.selectedRunId || runs[0]?.id || null;
       if (targetId) {
         STATE.selectedRunId = targetId;
@@ -467,6 +687,10 @@ window.AgentHubApp = (function () {
   }
   function handleEsc() {
     if (STATE.hitlPending) { closeHitlBar('已取消写入操作'); return true; }
+    const hoModal = document.getElementById('handoff-modal');
+    if (hoModal && hoModal.classList.contains('open')) { closeHandoffModal(); return true; }
+    const wcModal = document.getElementById('watchdog-cfg-modal');
+    if (wcModal && wcModal.classList.contains('open')) { closeWatchdogConfig(); return true; }
     const lm = document.getElementById('launcher-modal');
     if (lm && lm.classList.contains('open')) { closeLauncher(); return true; }
     const wtModal = document.getElementById('wt-modal');
@@ -530,6 +754,20 @@ window.AgentHubApp = (function () {
           if (STATE.activeTab === 'board') {
             scheduleDebouncedRefresh(false, true);
           }
+        },
+        onWatchdogUpdate: () => { loadWatchdog(false); },
+        onWatchdogAlert: p => {
+          const lvl = p.alert_level === 'red' ? '红灯预警' : '黄灯提醒';
+          const tokK = Math.round(Number(p.context_tokens || 0) / 1000);
+          toast(`Antigravity ${lvl} (${tokK}K) · ${p.project_name || ''} ${p.title || ''}`);
+          loadWatchdog(false);
+        },
+        onHandoffReady: p => {
+          toast(`交接单已就绪：${p.project_name || ''} · ${p.title || ''}`);
+          loadWatchdog(false);
+          if (STATE.handoffView?.session?.conversation_id === p.conversation_id) {
+            openHandoffModal(p.conversation_id);
+          }
         }
       });
       poller = API.startAdaptivePolling(STATE, refreshAll);
@@ -546,6 +784,11 @@ window.AgentHubApp = (function () {
     confirmHitl, closeHitlBar, pauseRun, resumeRun, submitFollowup, cancelActiveRun,
     onModelChange, saveModel, saveQuotaPreset, toggleDormant, clearCooldown, pingAgent,
     openBudgetModal, closeBudgetModal, saveBudgetModal,
+    scanWatchdogNow, setWatchdogProjectFilter, toggleWatchdogIdle,
+    triggerWatchdogCompress, muteWatchdogSession, linkWatchdogParent, launchHandoff,
+    openHandoffModal, closeHandoffModal, toggleHandoffPrev,
+    copyCurrentHandoffPrompt, copyCurrentHandoffFull, recompressCurrentHandoff, launchCurrentHandoff,
+    openWatchdogConfig, closeWatchdogConfig, onWatchdogAgentChange, onWatchdogModelChange, saveWatchdogConfig,
     refreshAll, copyText, copyCodeBlock,
     openWorktreeDiff: wtId => WT.openDiff(wtId, wtDeps()),
     closeWorktreeDiff: () => WT.closeDiff(),

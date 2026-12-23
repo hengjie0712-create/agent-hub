@@ -5,6 +5,31 @@ import AgentHubCore
 
 // MARK: - Hub HTTP DTOs (http://127.0.0.1:17890)
 
+struct HubWatchdogTopAlertDTO: Decodable {
+    let conversation_id: String
+    let title: String?
+    let project_name: String?
+    let workspace_path: String?
+    let alert_level: String?
+    let context_tokens: Int?
+    let avg_latency_sec: Double?
+    let reasons: [String]?
+    let handoff_ready: Bool?
+    let handoff_path: String?
+    let handoff_prompt: String?
+    let last_alert_at: String?
+}
+
+struct HubWatchdogSummaryDTO: Decodable {
+    let enabled: Bool?
+    let redCount: Int?
+    let yellowCount: Int?
+    let trackedCount: Int?
+    let compressorAgent: String?
+    let compressorModel: String?
+    let topAlert: HubWatchdogTopAlertDTO?
+}
+
 struct HubOverviewDTO: Decodable {
     let generatedAt: String?
     let nativeAvailable: Bool?
@@ -15,6 +40,7 @@ struct HubOverviewDTO: Decodable {
     let agents: [HubAgentDTO]?
     let recentRuns: [HubRunDTO]?
     let routing: HubRoutingDTO?
+    let watchdog: HubWatchdogSummaryDTO?
 }
 
 struct HubRoutingDTO: Decodable {
@@ -194,6 +220,11 @@ final class AppModel: ObservableObject {
     @Published private(set) var routingRecommended: [String] = []
     @Published private(set) var routingTips: [String] = []
     @Published private(set) var modelSavingAgent: String?
+    @Published private(set) var watchdogRedCount = 0
+    @Published private(set) var watchdogYellowCount = 0
+    @Published private(set) var watchdogTopAlert: HubWatchdogTopAlertDTO?
+    @Published private(set) var pendingNotificationAlert: HubWatchdogTopAlertDTO?
+    private var lastNotifiedAlertKey = ""
 
     // Interface state lives on the model: the Command Line Tools toolchain ships without the
     // SwiftUI `@State` macro plugin, so views bind to these through `@ObservedObject`.
@@ -481,6 +512,29 @@ final class AppModel: ObservableObject {
         }
     }
 
+    private func hubAuthToken() -> String? {
+        let envDir = ProcessInfo.processInfo.environment["AGENTHUB_DATA_DIR"]
+        let baseDir: URL
+        if let envDir, !envDir.isEmpty {
+            baseDir = URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath)
+        } else {
+            baseDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agenthub")
+        }
+        let tokenURL = baseDir.appendingPathComponent("auth.token")
+        guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    private func applyHubAuth(_ req: inout URLRequest, jsonPost: Bool = false) {
+        if let token = hubAuthToken() {
+            req.setValue(token, forHTTPHeaderField: "X-AgentHub-Token")
+        }
+        if jsonPost {
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        }
+    }
+
     /// Fetches `/api/overview` from the local Hub daemon (127.0.0.1:17890).
     func refreshHubState(force: Bool = false) async {
         guard !hubRefreshInFlight else { return }
@@ -490,6 +544,7 @@ final class AppModel: ObservableObject {
         let path = force ? "api/overview?force=1" : "api/overview"
         let url = URL(string: path, relativeTo: baseURL) ?? baseURL.appendingPathComponent("api/overview")
         var req = URLRequest(url: url)
+        applyHubAuth(&req)
         req.timeoutInterval = force ? 8.0 : 4.0
 
         do {
@@ -519,6 +574,23 @@ final class AppModel: ObservableObject {
             recentRuns = overview.recentRuns ?? []
             routingRecommended = overview.routing?.recommended ?? []
             routingTips = overview.routing?.tips ?? []
+            if let wd = overview.watchdog {
+                watchdogRedCount = wd.redCount ?? 0
+                watchdogYellowCount = wd.yellowCount ?? 0
+                watchdogTopAlert = wd.topAlert
+                if let top = wd.topAlert, let lvl = top.alert_level, lvl == "yellow" || lvl == "red" {
+                    let tsKey = top.last_alert_at ?? ""
+                    let key = "\(top.conversation_id)|\(lvl)|\(tsKey)"
+                    if !tsKey.isEmpty && key != lastNotifiedAlertKey {
+                        lastNotifiedAlertKey = key
+                        pendingNotificationAlert = top
+                    }
+                }
+            } else {
+                watchdogRedCount = 0
+                watchdogYellowCount = 0
+                watchdogTopAlert = nil
+            }
         } catch {
             hubConnected = false
         }
@@ -555,6 +627,38 @@ final class AppModel: ObservableObject {
         pb.clearContents()
         pb.setString(text, forType: .string)
         showNotice(label)
+    }
+
+    func consumePendingNotification() {
+        pendingNotificationAlert = nil
+    }
+
+    /// Triggers one-click handoff (copies 2-line prompt + switches to Antigravity).
+    func launchHandoff(convId: String, prompt: String?) {
+        if let prompt, !prompt.isEmpty {
+            let pb = NSPasteboard.general
+            pb.clearContents()
+            pb.setString(prompt, forType: .string)
+        }
+        Task {
+            let url = baseURL.appendingPathComponent("api/watchdog/sessions/\(convId)/launch_handoff")
+            var req = URLRequest(url: url)
+            req.httpMethod = "POST"
+            applyHubAuth(&req, jsonPost: true)
+            req.httpBody = try? JSONSerialization.data(withJSONObject: ["open_app": true, "copy_prompt": true])
+            do {
+                let (_, resp) = try await session.data(for: req)
+                if (resp as? HTTPURLResponse)?.statusCode == 200 {
+                    showNotice("已复制交接指令并切到 Antigravity")
+                } else {
+                    activate(.antigravity)
+                    showNotice("已复制交接指令并切到 Antigravity")
+                }
+            } catch {
+                activate(.antigravity)
+                showNotice("已复制交接指令并切到 Antigravity")
+            }
+        }
     }
 
     /// Switches model and/or reasoning effort for an external CLI agent via the Hub daemon.
@@ -612,7 +716,7 @@ final class AppModel: ObservableObject {
         let url = baseURL.appendingPathComponent("api/budgets/\(agentId)")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
-        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        applyHubAuth(&req, jsonPost: true)
         guard let encoded = try? JSONSerialization.data(withJSONObject: body) else { return nil }
         req.httpBody = encoded
 
@@ -637,6 +741,7 @@ final class AppModel: ObservableObject {
         let url = baseURL.appendingPathComponent("api/budgets/\(agentId)/clear_cooldown")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        applyHubAuth(&req, jsonPost: true)
         do {
             let (_, resp) = try await session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
@@ -655,6 +760,7 @@ final class AppModel: ObservableObject {
         let url = baseURL.appendingPathComponent("api/runs/\(runId)/cancel")
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        applyHubAuth(&req, jsonPost: true)
         do {
             let (_, resp) = try await session.data(for: req)
             guard (resp as? HTTPURLResponse)?.statusCode == 200 else {

@@ -283,7 +283,7 @@ final class StudioWindowController: NSObject, NSWindowDelegate, WKScriptMessageH
               @keyframes s{0%{background-position:200% 0}100%{background-position:-200% 0}}
             </style>
             </head><body>
-              <div class="top">正在连接 Agent Hub v0.6 总控引擎…</div>
+              <div class="top">正在连接 Agent Hub v0.8 总控引擎…</div>
               <div class="wrap">
                 <div class="side"><div class="sk" style="height:52px"></div><div class="sk" style="height:52px"></div><div class="sk" style="height:52px"></div></div>
                 <div class="main"><div class="sk" style="flex:1"></div><div class="sk" style="height:170px"></div></div>

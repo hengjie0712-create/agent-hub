@@ -1,0 +1,2 @@
+{"timestamp": 1766448000000, "message": {"usage": {"input_tokens": 400, "cache_read_input_tokens": 150, "output_tokens": 90}}}
+{"timestamp": 1766448060000, "message": {"usage": {"input_tokens": 200, "cache_read_input_tokens": 50, "output_tokens": 60}}}

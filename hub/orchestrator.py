@@ -10,6 +10,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 
 from . import AGENT_META, AGENT_ORDER, events, get_agent_order
+from .handoff import redact_secrets
 from .worktree import create_run_worktrees
 from .adapters import (
     cancel_run_processes,
@@ -36,10 +37,12 @@ _ROUND_MAX_CHARS = 3500
 _SENSITIVE_NAME_TOKENS = (
     ".env", "credential", "credentials", "credential-secret",
     "id_rsa", "id_ed25519", "id_ecdsa", "authorized_keys",
-    "hub.db", "token", "secret",
+    "hub.db", "token", "secret", "passwd", "password",
 )
+_SENSITIVE_EXACT_NAMES = {"auth.token", ".npmrc", ".pypirc", ".netrc"}
+_SENSITIVE_ALLOW_NAMES = {"tokens.css", "design-tokens.css", "design_tokens.json"}
 _SENSITIVE_SUFFIXES = (".pem", ".key", ".p12", ".pfx", ".keystore")
-_SENSITIVE_DIRS = {".ssh", ".gnupg", ".agenthub", ".workbuddy-key-fallback", ".aws"}
+_SENSITIVE_DIRS = {".ssh", ".gnupg", ".agenthub", ".workbuddy-key-fallback", ".aws", ".kube", ".docker"}
 
 
 def pick_smart_agents(
@@ -124,13 +127,15 @@ def _is_sensitive_path(path: Path) -> bool:
     name_low = path.name.lower()
     if any(part.lower() in _SENSITIVE_DIRS for part in path.parts):
         return True
+    if name_low in _SENSITIVE_EXACT_NAMES:
+        return True
     if name_low.endswith(_SENSITIVE_SUFFIXES):
         return True
     if name_low == ".env" or name_low.startswith(".env."):
         return True
+    if name_low in _SENSITIVE_ALLOW_NAMES:
+        return False
     if any(tok in name_low for tok in _SENSITIVE_NAME_TOKENS if tok != ".env"):
-        if path.suffix.lower() in {".py", ".swift", ".ts", ".tsx", ".js", ".md", ".html", ".css"}:
-            return name_low.startswith(("credential", "secret", "id_rsa", "id_ed25519"))
         return True
     return False
 
@@ -157,18 +162,18 @@ def _load_files_context(
     root = Path(base_dir).expanduser().resolve() if base_dir else None
 
     for raw in files:
+        if root is None:
+            blocks.append(f"### 文件 `{raw}`\n（已跳过：未指定 project_path 时禁止读取本地文件）")
+            continue
         p = Path(str(raw)).expanduser()
         if not p.is_absolute():
-            if root is None:
-                blocks.append(f"### 文件 `{raw}`\n（已跳过：未指定 project_path 时不读取相对路径）")
-                continue
             p = root / p
         try:
             resolved = p.resolve()
         except Exception as exc:
             blocks.append(f"### 文件 `{raw}`\n（路径解析失败：{exc}）")
             continue
-        if root is not None and not resolved.is_relative_to(root):
+        if not resolved.is_relative_to(root):
             blocks.append(f"### 文件 `{raw}`\n（已跳过：路径超出项目根目录）")
             continue
         if _is_sensitive_path(resolved):
@@ -181,15 +186,22 @@ def _load_files_context(
             if not resolved.is_file():
                 blocks.append(f"### 文件 `{raw}`\n（未找到该文件）")
                 continue
-            text = resolved.read_text(encoding="utf-8", errors="replace")
+            read_cap = max(max_per_file * 4, 65536)
+            with open(resolved, "rb") as fh:
+                raw_bytes = fh.read(read_cap)
+            truncated_read = len(raw_bytes) >= read_cap
+            text = raw_bytes.decode("utf-8", errors="replace")
         except Exception as exc:
             blocks.append(f"### 文件 `{raw}`\n（读取失败：{exc}）")
             continue
         valid_count += 1
         body = "\n".join(f"{i + 1}: {ln}" for i, ln in enumerate(text.splitlines()))
+        body, _ = redact_secrets(body)
         budget = min(max_per_file, max_total_chars - used)
         if len(body) > budget:
             body = body[:budget] + f"\n…（原长 {len(body)} 字符，已截断）"
+        elif truncated_read:
+            body = body + f"\n…（文件超过读取上限 {read_cap} 字节，已截断）"
         used += len(body)
         blocks.append(f"### 文件 `{resolved}`\n```\n{body}\n```")
 
@@ -210,6 +222,18 @@ def _git_out(repo_path: str, args: List[str], timeout: int = 5) -> str:
     return proc.stdout.strip() if proc.returncode == 0 else ""
 
 
+_DIFF_EXCLUDE_PATHSPECS = [
+    "--",
+    ".",
+    ":!*.pem",
+    ":!*.key",
+    ":!.env",
+    ":!.env.*",
+    ":!*credentials*",
+    ":!*auth.token*",
+]
+
+
 def _collect_git_diff(repo_path: Optional[str], *, stat_only: bool = False, max_chars: int = 10000) -> str:
     if not repo_path:
         return ""
@@ -222,19 +246,26 @@ def _collect_git_diff(repo_path: Optional[str], *, stat_only: bool = False, max_
         parts: List[str] = []
         st = _git_out(rp, ["status", "--short"], timeout=4)
         if st:
+            st, _ = redact_secrets(st)
             parts.append(("【变更文件】\n" if stat_only else "【git status --short】\n```\n") + st + ("" if stat_only else "\n```"))
         if stat_only:
-            df = _git_out(rp, ["diff", "--stat"], timeout=5)
+            df = _git_out(rp, ["diff", "--stat"] + _DIFF_EXCLUDE_PATHSPECS, timeout=5)
             if df:
+                df, _ = redact_secrets(df)
                 parts.append("【Diff 统计】\n" + df)
-            return "\n\n".join(parts) if parts else "（工作树内暂无文件改动）"
-        staged = _git_out(rp, ["diff", "--cached"], timeout=6)
-        unstaged = _git_out(rp, ["diff"], timeout=6)
+            out = "\n\n".join(parts) if parts else "（工作树内暂无文件改动）"
+            out, _ = redact_secrets(out)
+            return out
+        staged = _git_out(rp, ["diff", "--cached"] + _DIFF_EXCLUDE_PATHSPECS, timeout=6)
+        unstaged = _git_out(rp, ["diff"] + _DIFF_EXCLUDE_PATHSPECS, timeout=6)
         if staged:
+            staged, _ = redact_secrets(staged)
             parts.append("【Staged Diff】\n```diff\n" + staged + "\n```")
         if unstaged:
+            unstaged, _ = redact_secrets(unstaged)
             parts.append("【Unstaged Diff】\n```diff\n" + unstaged + "\n```")
         out = "\n\n".join(parts)
+        out, _ = redact_secrets(out)
         return out if len(out) <= max_chars else out[:max_chars] + "\n…（Diff 较长，已截断）"
     except Exception as exc:
         return f"（读取 Git diff 失败：{exc}）"

@@ -1,4 +1,4 @@
-"""Command-line entry point for Agent Hub v0.5 (including `/swarm` parallel `agenthub run` and `doctor`)."""
+"""Command-line entry point for Agent Hub v0.8 (including `/swarm` parallel `agenthub run`, `watchdog`, and `doctor`)."""
 
 from __future__ import annotations
 
@@ -10,12 +10,14 @@ from typing import List, Optional
 
 from . import AGENT_META, DEFAULT_HOST, DEFAULT_PORT, VERSION, data_dir, get_agent_meta, providers
 from .adapters import normalize_model_spec
-from .db import get_run, init_db, list_runs, list_worktrees, update_budget
+from .db import get_run, init_db, list_runs, list_worktrees, update_budget, update_watchdog_config
+from .handoff import compress_session, launch_handoff_to_antigravity, read_handoff_bundle
 from .longrun import execute_worker_run, pause_run, resume_run, steer_run
 from .mcp_server import serve_stdio
 from .orchestrator import quick_ping, start_dispatch, start_roundtable, start_run
 from .server import build_limits_payload, run_server
 from .telemetry import get_models_overview, get_overview, rank_agents
+from .watchdog import list_watchdog_payload, poll_once
 from .worktree import discard_worktree, get_worktree_diff, merge_worktree, prune_worktrees
 
 
@@ -34,11 +36,11 @@ def main(argv: Optional[List[str]] = None) -> int:
 
     sub.add_parser("mcp", help="以 Stdio 模式启动 MCP Server")
 
-    p_ov = sub.add_parser("overview", help="查看 7 个 Agent 额度、模型、分级与状态")
+    p_ov = sub.add_parser("overview", help="查看全部已加载 Agent 的额度、模型、分级与状态")
     p_ov.add_argument("--json", action="store_true")
     p_ov.add_argument("--force", action="store_true")
 
-    p_doc = sub.add_parser("doctor", help="诊断全部 7 个 Agent 的安装、CLI 版本、分级与即插即用提示")
+    p_doc = sub.add_parser("doctor", help="诊断全部已加载 Agent 的安装、CLI 版本、分级与即插即用提示")
     p_doc.add_argument("--json", action="store_true")
     p_doc.add_argument("--force", action="store_true")
 
@@ -152,6 +154,32 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_runs = sub.add_parser("runs", help="查看历史共创与派单记录")
     p_runs.add_argument("run_id", nargs="?")
     p_runs.add_argument("--json", action="store_true")
+
+    p_wd = sub.add_parser("watchdog", help="Antigravity 上下文看门狗与增量交接单（status/compress/handoff/config）")
+    p_wd_sub = p_wd.add_subparsers(dest="wd_cmd", required=True)
+    p_wd_st = p_wd_sub.add_parser("status", help="查看活跃窗口水位与交接单状态")
+    p_wd_st.add_argument("--project", dest="project_path", default=None)
+    p_wd_st.add_argument("--scan", action="store_true")
+    p_wd_st.add_argument("--json", action="store_true")
+    p_wd_cmp = p_wd_sub.add_parser("compress", help="立即为指定窗口生成或增量更新 HANDOFF.md")
+    p_wd_cmp.add_argument("conv_id")
+    p_wd_cmp.add_argument("--full", action="store_true")
+    p_wd_cmp.add_argument("--json", action="store_true")
+    p_wd_ho = p_wd_sub.add_parser("handoff", help="查看/复制交接指令并可选切到 Antigravity")
+    p_wd_ho.add_argument("conv_id")
+    p_wd_ho.add_argument("--copy", action="store_true")
+    p_wd_ho.add_argument("--open", action="store_true")
+    p_wd_ho.add_argument("--full-text", action="store_true")
+    p_wd_ho.add_argument("--json", action="store_true")
+    p_wd_cfg = p_wd_sub.add_parser("config", help="查看或修改看门狗与压缩引擎配置")
+    p_wd_cfg.add_argument("--agent", default=None)
+    p_wd_cfg.add_argument("--model", default=None)
+    p_wd_cfg.add_argument("--yellow-tokens", type=int, default=None)
+    p_wd_cfg.add_argument("--red-tokens", type=int, default=None)
+    p_wd_cfg.add_argument("--notify-yellow", type=int, choices=[0, 1], default=None)
+    p_wd_cfg.add_argument("--notify-red", type=int, choices=[0, 1], default=None)
+    p_wd_cfg.add_argument("--auto-compress", type=int, choices=[0, 1], default=None)
+    p_wd_cfg.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
 
@@ -481,6 +509,79 @@ def main(argv: Optional[List[str]] = None) -> int:
                 if s["diff_summary"]:
                     print(s["diff_summary"])
         return 0 if run["status"] == "succeeded" else 1
+
+    if args.cmd == "watchdog":
+        if args.wd_cmd == "status":
+            if args.scan:
+                poll_once()
+            data = list_watchdog_payload(workspace_path=args.project_path, refresh=False)
+            if args.json:
+                _print_json(data)
+                return 0
+            cfg = data["config"]
+            print(
+                f"Antigravity Context Watchdog | 压缩引擎: {cfg['compressor_agent']}"
+                + (f"/{cfg['compressor_model']}" if cfg.get("compressor_model") else "")
+                + f" | 黄灯≥{cfg['yellow_tokens']//1000}K 红灯≥{cfg['red_tokens']//1000}K"
+            )
+            sessions = data["sessions"]
+            if not sessions:
+                print("当前没有 72h 内活跃的顶层会话。")
+                return 0
+            for s in sessions:
+                icon = "🔴" if s["alert_level"] == "red" else ("🟡" if s["alert_level"] == "yellow" else "🟢")
+                tok_k = f"{s['context_tokens'] // 1000}K"
+                ho = "交接就绪" if s["handoff_ready"] else ("短会话免压" if s.get("skip_auto_compress") else s["compress_status"])
+                chain = f" 接力#{s['chain_depth']}" if s.get("parent_conv_id") else ""
+                print(f"{icon} [{s['project_name']}] {s['conversation_id'][:8]}  {tok_k:>5}  均耗{s['avg_latency_sec']:>4.1f}s  [{ho}]{chain}  {s['title'][:40]}")
+            return 0
+
+        if args.wd_cmd == "compress":
+            res = compress_session(args.conv_id, force_full=args.full, manual=True)
+            if args.json:
+                _print_json(res)
+            elif res.get("ok"):
+                print(f"已生成交接单 ({res['compressor_used']}): {res['handoff_path']}")
+            else:
+                print(f"压缩失败: {res.get('error')}", file=sys.stderr)
+            return 0 if res.get("ok") else 1
+
+        if args.wd_cmd == "handoff":
+            if args.copy or args.open:
+                res = launch_handoff_to_antigravity(args.conv_id, open_app=args.open, copy_prompt=args.copy)
+                if args.json:
+                    _print_json(res)
+                else:
+                    print(res.get("tip") or res.get("prompt") or res.get("error"))
+                return 0 if res.get("ok") else 1
+            bundle = read_handoff_bundle(args.conv_id)
+            if args.json:
+                _print_json(bundle)
+            elif bundle.get("ok"):
+                print(bundle["markdown"] if args.full_text else bundle["prompt"])
+            else:
+                print(bundle.get("error"), file=sys.stderr)
+            return 0 if bundle.get("ok") else 1
+
+        if args.wd_cmd == "config":
+            upd = {}
+            if args.agent is not None:
+                upd["compressor_agent"] = args.agent
+            if args.model is not None:
+                upd["compressor_model"] = args.model
+            if args.yellow_tokens is not None:
+                upd["yellow_tokens"] = args.yellow_tokens
+            if args.red_tokens is not None:
+                upd["red_tokens"] = args.red_tokens
+            if args.notify_yellow is not None:
+                upd["notify_yellow"] = bool(args.notify_yellow)
+            if args.notify_red is not None:
+                upd["notify_red"] = bool(args.notify_red)
+            if args.auto_compress is not None:
+                upd["auto_compress"] = bool(args.auto_compress)
+            cfg = update_watchdog_config(**upd)
+            _print_json(cfg)
+            return 0
 
     if args.cmd == "runs":
         if args.run_id:

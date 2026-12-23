@@ -259,6 +259,71 @@ def init_db(path: Optional[Path] = None) -> Path:
             CREATE INDEX IF NOT EXISTS idx_steps_status ON run_steps(status, agent_id);
             CREATE INDEX IF NOT EXISTS idx_worktrees_run ON worktrees(run_id, agent_id);
             CREATE INDEX IF NOT EXISTS idx_worktrees_status ON worktrees(status);
+
+            CREATE TABLE IF NOT EXISTS watchdog_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                enabled INTEGER NOT NULL DEFAULT 1,
+                poll_interval_sec INTEGER NOT NULL DEFAULT 3,
+                yellow_tokens INTEGER NOT NULL DEFAULT 220000,
+                red_tokens INTEGER NOT NULL DEFAULT 350000,
+                yellow_avg_latency_sec INTEGER NOT NULL DEFAULT 45,
+                red_step_latency_sec INTEGER NOT NULL DEFAULT 90,
+                yellow_inflight_sec INTEGER NOT NULL DEFAULT 60,
+                red_inflight_sec INTEGER NOT NULL DEFAULT 110,
+                auto_compress INTEGER NOT NULL DEFAULT 1,
+                compressor_agent TEXT NOT NULL DEFAULT 'zcode',
+                compressor_model TEXT NOT NULL DEFAULT '',
+                notify_enabled INTEGER NOT NULL DEFAULT 1,
+                notify_yellow INTEGER NOT NULL DEFAULT 1,
+                notify_red INTEGER NOT NULL DEFAULT 1,
+                notify_cooldown_min INTEGER NOT NULL DEFAULT 20,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS watchdog_sessions (
+                conversation_id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                project_id TEXT NOT NULL DEFAULT '',
+                project_name TEXT NOT NULL DEFAULT '',
+                workspace_path TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                is_busy INTEGER NOT NULL DEFAULT 0,
+                last_modified_at TEXT,
+                transcript_path TEXT NOT NULL DEFAULT '',
+                transcript_inode INTEGER NOT NULL DEFAULT 0,
+                transcript_offset INTEGER NOT NULL DEFAULT 0,
+                latest_step_index INTEGER NOT NULL DEFAULT -1,
+                last_checkpoint_step INTEGER NOT NULL DEFAULT -1,
+                context_tokens INTEGER NOT NULL DEFAULT 0,
+                recent_latencies_json TEXT NOT NULL DEFAULT '[]',
+                avg_latency_sec REAL NOT NULL DEFAULT 0,
+                max_latency_sec REAL NOT NULL DEFAULT 0,
+                inflight_sec REAL NOT NULL DEFAULT 0,
+                alert_level TEXT NOT NULL DEFAULT 'green',
+                alert_reasons_json TEXT NOT NULL DEFAULT '[]',
+                last_alert_level TEXT NOT NULL DEFAULT 'green',
+                last_alert_at TEXT,
+                last_alert_tokens INTEGER NOT NULL DEFAULT 0,
+                muted_until TEXT,
+                mute_until_checkpoint INTEGER NOT NULL DEFAULT 0,
+                parent_conv_id TEXT NOT NULL DEFAULT '',
+                chain_root_id TEXT NOT NULL DEFAULT '',
+                chain_depth INTEGER NOT NULL DEFAULT 1,
+                chain_link_source TEXT NOT NULL DEFAULT '',
+                compress_status TEXT NOT NULL DEFAULT 'idle',
+                last_compressed_step INTEGER NOT NULL DEFAULT -1,
+                last_compressed_tokens INTEGER NOT NULL DEFAULT 0,
+                last_compressed_at TEXT,
+                compressor_used TEXT NOT NULL DEFAULT '',
+                handoff_path TEXT NOT NULL DEFAULT '',
+                handoff_version INTEGER NOT NULL DEFAULT 0,
+                redacted_count INTEGER NOT NULL DEFAULT 0,
+                compress_error TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_wd_sessions_modified ON watchdog_sessions(last_modified_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_wd_sessions_project ON watchdog_sessions(project_id, workspace_path);
             """
         )
         # Idempotent schema migrations for pre-v0.4 / pre-v0.5 / pre-v0.7 databases
@@ -273,6 +338,10 @@ def init_db(path: Optional[Path] = None) -> Path:
         _ensure_column(conn, "budgets", "quota_preset", "TEXT NOT NULL DEFAULT ''")
 
         now = utc_now()
+        conn.execute(
+            "INSERT OR IGNORE INTO watchdog_config (id, updated_at) VALUES (1, ?)",
+            (now,),
+        )
         if dormant_added:
             conn.execute(
                 "UPDATE budgets SET dormant = 1, updated_at = ? WHERE agent_id = 'qoder'",
@@ -888,88 +957,6 @@ def get_worktree(wt_id: str, db: Optional[Path] = None) -> Optional[Dict[str, An
     row = conn.execute("SELECT * FROM worktrees WHERE id = ?", (wt_id,)).fetchone()
     return _row_to_worktree(row) if row else None
 
-
-# ---------------------------------------------------------------------------
-# Cross-process Events Bus
-# ---------------------------------------------------------------------------
-
-def append_event(
-    event_type: str,
-    payload: Dict[str, Any],
-    *,
-    origin_pid: Optional[int] = None,
-    created_at: Optional[float] = None,
-    db: Optional[Path] = None,
-) -> int:
-    conn = _ensure_db(db)
-    pid = os.getpid() if origin_pid is None else int(origin_pid)
-    ts = float(time.time() if created_at is None else created_at)
-    cur = conn.execute(
-        "INSERT INTO events (origin_pid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
-        (pid, str(event_type or "message"), json.dumps(payload or {}, ensure_ascii=False), ts),
-    )
-    seq = int(cur.lastrowid or 0)
-    if seq > _EVENTS_KEEP_ROWS and (seq % 50 == 0):
-        conn.execute("DELETE FROM events WHERE seq < ?", (seq - _EVENTS_KEEP_ROWS,))
-    conn.commit()
-    return seq
-
-
-def latest_event_seq(db: Optional[Path] = None) -> int:
-    conn = _ensure_db(db)
-    row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM events").fetchone()
-    return int(row["m"] or 0) if row else 0
-
-
-def read_events_since(
-    after_seq: int,
-    *,
-    limit: int = 100,
-    exclude_pid: Optional[int] = None,
-    db: Optional[Path] = None,
-) -> List[Dict[str, Any]]:
-    conn = _ensure_db(db)
-    safe_lim = max(1, min(int(limit), 500))
-    if exclude_pid is not None:
-        rows = conn.execute(
-            """
-            SELECT seq, origin_pid, event_type, payload_json, created_at
-            FROM events
-            WHERE seq > ? AND origin_pid != ?
-            ORDER BY seq ASC
-            LIMIT ?
-            """,
-            (int(after_seq), int(exclude_pid), safe_lim),
-        ).fetchall()
-    else:
-        rows = conn.execute(
-            """
-            SELECT seq, origin_pid, event_type, payload_json, created_at
-            FROM events
-            WHERE seq > ?
-            ORDER BY seq ASC
-            LIMIT ?
-            """,
-            (int(after_seq), safe_lim),
-        ).fetchall()
-    out: List[Dict[str, Any]] = []
-    for r in rows:
-        try:
-            data = json.loads(r["payload_json"] or "{}")
-            if not isinstance(data, dict):
-                data = {}
-        except Exception:
-            data = {}
-        out.append({
-            "seq": int(r["seq"]),
-            "origin_pid": int(r["origin_pid"]),
-            "event": str(r["event_type"]),
-            "data": data,
-            "ts": float(r["created_at"]),
-        })
-    return out
-
-
 def list_worktrees(
     *,
     run_id: Optional[str] = None,
@@ -1097,3 +1084,314 @@ def read_events_since(
             "ts": float(r["created_at"]),
         })
     return out
+
+
+# ---------------------------------------------------------------------------
+# Antigravity Context Watchdog & Handoff Sidecar
+# ---------------------------------------------------------------------------
+
+def _row_to_watchdog_config(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "enabled": bool(row["enabled"]),
+        "poll_interval_sec": int(row["poll_interval_sec"] or 3),
+        "yellow_tokens": int(row["yellow_tokens"] or 220000),
+        "red_tokens": int(row["red_tokens"] or 350000),
+        "yellow_avg_latency_sec": int(row["yellow_avg_latency_sec"] or 45),
+        "red_step_latency_sec": int(row["red_step_latency_sec"] or 90),
+        "yellow_inflight_sec": int(row["yellow_inflight_sec"] or 60),
+        "red_inflight_sec": int(row["red_inflight_sec"] or 110),
+        "auto_compress": bool(row["auto_compress"]),
+        "compressor_agent": str(row["compressor_agent"] or "zcode"),
+        "compressor_model": str(row["compressor_model"] or ""),
+        "notify_enabled": bool(row["notify_enabled"]),
+        "notify_yellow": bool(row["notify_yellow"]),
+        "notify_red": bool(row["notify_red"]),
+        "notify_cooldown_min": int(row["notify_cooldown_min"] or 20),
+        "updated_at": row["updated_at"],
+    }
+
+
+def _default_watchdog_config() -> Dict[str, Any]:
+    return {
+        "enabled": True,
+        "poll_interval_sec": 3,
+        "yellow_tokens": 220000,
+        "red_tokens": 350000,
+        "yellow_avg_latency_sec": 45,
+        "red_step_latency_sec": 90,
+        "yellow_inflight_sec": 60,
+        "red_inflight_sec": 110,
+        "auto_compress": True,
+        "compressor_agent": "zcode",
+        "compressor_model": "",
+        "notify_enabled": True,
+        "notify_yellow": True,
+        "notify_red": True,
+        "notify_cooldown_min": 20,
+        "updated_at": utc_now(),
+    }
+
+
+def get_watchdog_config(db: Optional[Path] = None) -> Dict[str, Any]:
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT * FROM watchdog_config WHERE id = 1").fetchone()
+    if not row:
+        now = utc_now()
+        conn.execute("INSERT OR IGNORE INTO watchdog_config (id, updated_at) VALUES (1, ?)", (now,))
+        conn.commit()
+        row = conn.execute("SELECT * FROM watchdog_config WHERE id = 1").fetchone()
+    return _row_to_watchdog_config(row) if row else _default_watchdog_config()
+
+
+def update_watchdog_config(db: Optional[Path] = None, **fields: Any) -> Dict[str, Any]:
+    conn = _ensure_db(db)
+    cur = get_watchdog_config(db=db)
+    int_ranges = {
+        "poll_interval_sec": (1, 60),
+        "yellow_tokens": (20000, 2000000),
+        "red_tokens": (30000, 3000000),
+        "yellow_avg_latency_sec": (5, 600),
+        "red_step_latency_sec": (10, 900),
+        "yellow_inflight_sec": (10, 900),
+        "red_inflight_sec": (15, 1200),
+        "notify_cooldown_min": (1, 240),
+    }
+    bool_fields = {"enabled", "auto_compress", "notify_enabled", "notify_yellow", "notify_red"}
+    updates: List[str] = []
+    params: List[Any] = []
+    merged: Dict[str, Any] = dict(cur)
+
+    for k, val in fields.items():
+        if val is None:
+            continue
+        if k in bool_fields:
+            bval = 1 if bool(val) else 0
+            updates.append(f"{k} = ?")
+            params.append(bval)
+            merged[k] = bool(bval)
+        elif k in int_ranges:
+            lo, hi = int_ranges[k]
+            try:
+                ival = max(lo, min(hi, int(val)))
+            except (TypeError, ValueError):
+                continue
+            updates.append(f"{k} = ?")
+            params.append(ival)
+            merged[k] = ival
+        elif k == "compressor_agent":
+            sval = str(val).strip().lower() or "zcode"
+            updates.append("compressor_agent = ?")
+            params.append(sval)
+            merged["compressor_agent"] = sval
+        elif k == "compressor_model":
+            sval = str(val).strip()
+            updates.append("compressor_model = ?")
+            params.append(sval)
+            merged["compressor_model"] = sval
+
+    # Ensure red threshold is always strictly above yellow threshold
+    if merged["red_tokens"] <= merged["yellow_tokens"]:
+        fixed = merged["yellow_tokens"] + 50000
+        if "red_tokens = ?" in updates:
+            idx = updates.index("red_tokens = ?")
+            params[idx] = fixed
+        else:
+            updates.append("red_tokens = ?")
+            params.append(fixed)
+        merged["red_tokens"] = fixed
+
+    if updates:
+        now = utc_now()
+        updates.append("updated_at = ?")
+        params.append(now)
+        conn.execute(f"UPDATE watchdog_config SET {', '.join(updates)} WHERE id = 1", params)
+        conn.commit()
+    result = get_watchdog_config(db=db)
+    events.publish("watchdog_config", result)
+    return result
+
+
+def _row_to_watchdog_session(row: sqlite3.Row) -> Dict[str, Any]:
+    try:
+        latencies = json.loads(row["recent_latencies_json"] or "[]")
+        if not isinstance(latencies, list):
+            latencies = []
+    except Exception:
+        latencies = []
+    try:
+        reasons = json.loads(row["alert_reasons_json"] or "[]")
+        if not isinstance(reasons, list):
+            reasons = []
+    except Exception:
+        reasons = []
+    muted_until = row["muted_until"]
+    muted_active = False
+    if muted_until:
+        dt = _parse_iso_utc(muted_until)
+        if dt and dt > datetime.now(timezone.utc):
+            muted_active = True
+    if bool(row["mute_until_checkpoint"]):
+        muted_active = True
+    return {
+        "conversation_id": row["conversation_id"],
+        "title": row["title"] or "",
+        "project_id": row["project_id"] or "",
+        "project_name": row["project_name"] or "",
+        "workspace_path": row["workspace_path"] or "",
+        "model": row["model"] or "",
+        "is_busy": bool(row["is_busy"]),
+        "last_modified_at": row["last_modified_at"],
+        "transcript_path": row["transcript_path"] or "",
+        "transcript_inode": int(row["transcript_inode"] or 0),
+        "transcript_offset": int(row["transcript_offset"] or 0),
+        "latest_step_index": int(row["latest_step_index"] if row["latest_step_index"] is not None else -1),
+        "last_checkpoint_step": int(row["last_checkpoint_step"] if row["last_checkpoint_step"] is not None else -1),
+        "context_tokens": int(row["context_tokens"] or 0),
+        "recent_latencies": [round(float(x), 1) for x in latencies if isinstance(x, (int, float))],
+        "avg_latency_sec": round(float(row["avg_latency_sec"] or 0.0), 1),
+        "max_latency_sec": round(float(row["max_latency_sec"] or 0.0), 1),
+        "inflight_sec": round(float(row["inflight_sec"] or 0.0), 1),
+        "alert_level": row["alert_level"] or "green",
+        "alert_reasons": [str(r) for r in reasons],
+        "last_alert_level": row["last_alert_level"] or "green",
+        "last_alert_at": row["last_alert_at"],
+        "last_alert_tokens": int(row["last_alert_tokens"] or 0),
+        "muted_until": muted_until,
+        "mute_until_checkpoint": bool(row["mute_until_checkpoint"]),
+        "muted_active": muted_active,
+        "parent_conv_id": row["parent_conv_id"] or "",
+        "chain_root_id": row["chain_root_id"] or row["conversation_id"],
+        "chain_depth": int(row["chain_depth"] or 1),
+        "chain_link_source": row["chain_link_source"] or "",
+        "compress_status": row["compress_status"] or "idle",
+        "last_compressed_step": int(row["last_compressed_step"] if row["last_compressed_step"] is not None else -1),
+        "last_compressed_tokens": int(row["last_compressed_tokens"] or 0),
+        "last_compressed_at": row["last_compressed_at"],
+        "compressor_used": row["compressor_used"] or "",
+        "handoff_path": row["handoff_path"] or "",
+        "handoff_version": int(row["handoff_version"] or 0),
+        "redacted_count": int(row["redacted_count"] or 0),
+        "compress_error": row["compress_error"] or "",
+        "updated_at": row["updated_at"],
+    }
+
+
+_WATCHDOG_SESSION_COLS = {
+    "title", "project_id", "project_name", "workspace_path", "model", "is_busy",
+    "last_modified_at", "transcript_path", "transcript_inode", "transcript_offset",
+    "latest_step_index", "last_checkpoint_step", "context_tokens",
+    "recent_latencies_json", "avg_latency_sec", "max_latency_sec", "inflight_sec",
+    "alert_level", "alert_reasons_json", "last_alert_level", "last_alert_at",
+    "last_alert_tokens", "muted_until", "mute_until_checkpoint",
+    "parent_conv_id", "chain_root_id", "chain_depth", "chain_link_source",
+    "compress_status", "last_compressed_step", "last_compressed_tokens",
+    "last_compressed_at", "compressor_used", "handoff_path", "handoff_version",
+    "redacted_count", "compress_error",
+}
+
+
+def get_watchdog_session(conversation_id: str, db: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    row = conn.execute(
+        "SELECT * FROM watchdog_sessions WHERE conversation_id = ?",
+        (str(conversation_id),),
+    ).fetchone()
+    return _row_to_watchdog_session(row) if row else None
+
+
+def list_watchdog_sessions(
+    project_id: Optional[str] = None,
+    workspace_path: Optional[str] = None,
+    limit: int = 30,
+    db: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    clauses: List[str] = []
+    params: List[Any] = []
+    if project_id:
+        clauses.append("project_id = ?")
+        params.append(str(project_id))
+    if workspace_path:
+        norm = str(Path(workspace_path).expanduser().resolve())
+        clauses.append("(workspace_path = ? OR workspace_path = ?)")
+        params.extend([norm, str(workspace_path).rstrip("/")])
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 200)))
+    rows = conn.execute(
+        f"""
+        SELECT * FROM watchdog_sessions
+        {where}
+        ORDER BY
+            CASE alert_level WHEN 'red' THEN 0 WHEN 'yellow' THEN 1 ELSE 2 END ASC,
+            is_busy DESC,
+            COALESCE(last_modified_at, '') DESC
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+    return [_row_to_watchdog_session(r) for r in rows]
+
+
+def upsert_watchdog_session(
+    conversation_id: str,
+    data: Dict[str, Any],
+    db: Optional[Path] = None,
+) -> Dict[str, Any]:
+    conn = _ensure_db(db)
+    cid = str(conversation_id).strip()
+    now = utc_now()
+    existing = conn.execute(
+        "SELECT conversation_id FROM watchdog_sessions WHERE conversation_id = ?",
+        (cid,),
+    ).fetchone()
+    filtered = {k: v for k, v in (data or {}).items() if k in _WATCHDOG_SESSION_COLS}
+    if not existing:
+        cols = ["conversation_id", "updated_at"] + list(filtered.keys())
+        vals: List[Any] = [cid, now] + list(filtered.values())
+        placeholders = ", ".join(["?"] * len(cols))
+        conn.execute(
+            f"INSERT INTO watchdog_sessions ({', '.join(cols)}) VALUES ({placeholders})",
+            vals,
+        )
+    elif filtered:
+        sets = ["updated_at = ?"] + [f"{k} = ?" for k in filtered.keys()]
+        vals = [now] + list(filtered.values()) + [cid]
+        conn.execute(
+            f"UPDATE watchdog_sessions SET {', '.join(sets)} WHERE conversation_id = ?",
+            vals,
+        )
+    conn.commit()
+    row = conn.execute(
+        "SELECT * FROM watchdog_sessions WHERE conversation_id = ?",
+        (cid,),
+    ).fetchone()
+    return _row_to_watchdog_session(row)
+
+
+def update_watchdog_session(
+    conversation_id: str,
+    db: Optional[Path] = None,
+    **fields: Any,
+) -> Optional[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    cid = str(conversation_id).strip()
+    filtered = {k: v for k, v in fields.items() if k in _WATCHDOG_SESSION_COLS}
+    existing = conn.execute(
+        "SELECT conversation_id FROM watchdog_sessions WHERE conversation_id = ?",
+        (cid,),
+    ).fetchone()
+    if not existing:
+        return None
+    if filtered:
+        sets = ["updated_at = ?"] + [f"{k} = ?" for k in filtered.keys()]
+        vals: List[Any] = [utc_now()] + list(filtered.values()) + [cid]
+        conn.execute(
+            f"UPDATE watchdog_sessions SET {', '.join(sets)} WHERE conversation_id = ?",
+            vals,
+        )
+        conn.commit()
+    row = conn.execute(
+        "SELECT * FROM watchdog_sessions WHERE conversation_id = ?",
+        (cid,),
+    ).fetchone()
+    return _row_to_watchdog_session(row) if row else None

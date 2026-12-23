@@ -697,6 +697,12 @@ def get_overview(force: bool = False) -> Dict[str, Any]:
     if uninstalled_names:
         routing_tips.append(f"未安装（运行 agenthub doctor 查看）：{'、'.join(uninstalled_names)}")
 
+    try:
+        from .watchdog import get_watchdog_summary
+        watchdog_summary = get_watchdog_summary()
+    except Exception:
+        watchdog_summary = {"enabled": True, "redCount": 0, "yellowCount": 0, "trackedCount": 0, "compressorAgent": "zcode", "compressorModel": "", "topAlert": None}
+
     return {
         "generatedAt": datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z"),
         "nativeAvailable": native is not None,
@@ -710,4 +716,5 @@ def get_overview(force: bool = False) -> Dict[str, Any]:
         "agents": agents_out,
         "recentRuns": recent_runs,
         "routing": {"recommended": recommended, "tips": routing_tips},
+        "watchdog": watchdog_summary,
     }

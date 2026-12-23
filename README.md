@@ -1,4 +1,4 @@
-# Agent Hub v0.7
+# Agent Hub v0.8
 
 A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** developers to observe, budget, and orchestrate local AI agent CLIs in one place — plug-and-play, offline-first, and zero credential scraping.
 
@@ -6,7 +6,23 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
   <img src="antigravity-plugin/assets/logo.svg" width="96" height="96" alt="Agent Hub — Calligraphic Relay" />
 </p>
 
-## What's New in v0.7
+<p align="center">
+  <img src="docs/assets/cockpit-light.png" width="49%" alt="Agent Hub v0.8 Cockpit (Light)" />
+  <img src="docs/assets/cockpit-dark.png" width="49%" alt="Agent Hub v0.8 Cockpit (Dark)" />
+</p>
+
+## What's New in v0.8
+
+- **Antigravity Context Watchdog & Sidecar Handoff**: Read-only incremental `transcript.jsonl` tailing (`hub/watchdog.py`), token/latency yellow & red hysteresis alerts, project-isolated rolling `HANDOFF.md` compression with secret redaction & local fallback (`hub/handoff.py`), `/handoff` skill, CLI (`agenthub watchdog ...`), and MCP `agenthub_status(action="watchdog")`.
+- **Local HTTP Security Gate (`auth.token` + CSRF)**: Per-install `0600` `~/.agenthub/auth.token` injected into the Cockpit UI (`X-AgentHub-Token` / `Authorization: Bearer` / `?token=` for SSE), strict `Host` / `Origin` / `Sec-Fetch-Site` enforcement on all routes, and `Content-Type: application/json` required on `POST` payloads.
+- **SSE `Last-Event-ID` Replay & Race-Free Tailer**: Persisted SQLite events replay cleanly on reconnect without cursor skips.
+- **Hardened File & Git Diff Redaction**: Stricter sensitive path blocking, mandatory `project_path` scoping, bounded binary reads, and secret redaction across both file contexts and git diffs.
+- **7/7 Built-in Swift Golden Fixture Tests (`0 skipped`)**: Synthetic golden fixtures covering all 7 built-in providers (`antigravity`, `zcode`, `workbuddy`, `minimax`, `codex`, `claude`, `qoder`) plus declarative providers.
+- **Universal Binary DMG & Homebrew Cask**: `arm64 + x86_64` DMG build script (`packaging/build-dmg.sh`) and Homebrew Cask (`packaging/homebrew/Casks/agenthub.rb`).
+
+> **Signing & Gatekeeper Note**: Releases are currently **ad-hoc signed** Universal Binaries (`arm64` + `x86_64`). Developer ID signing & notarization are supported via `AGENTHUB_SIGN_IDENTITY` and `AGENTHUB_NOTARY_PROFILE` when an Apple Developer certificate is available. Licensed under [MIT](LICENSE); see [CHANGELOG.md](CHANGELOG.md) for release history.
+
+## Previous Highlights (v0.7)
 
 - **Single-Agent Long-Run & Loop Mode**: Launch detached background tasks (`agenthub run --agent <id> --long-run | --loop --detach` or **`+ 新建任务 (⌘K)`**) that survive UI/MCP closure, lift the 8-turn readonly cap and 15-min stale-run false kill, and support `pause` / `resume` / mid-flight `steer` (`agenthub ctl`), `stop_marker` early convergence, and quota/cooldown auto-pause guardrails.
 - **SQLite Cross-Process Live Event Bus**: `hub/events.py` persists events into SQLite `events` and tails them from `hub serve`, delivering `<0.5s` live SSE updates even for detached `_worker`, `agenthub-mcp`, and CLI runs.
@@ -40,15 +56,31 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
 
 > Note on metrics: `scripts/check-usage.py` cross-checks that Swift native readers and an independent Python reader agree **0 mismatch(es)** on local disk log accounting. Plan quota presets and USD cost estimates are clearly labeled as estimates, not official vendor billing.
 
-## One-Command Install
+## Download & Install
 
-Requirements: macOS 14+ with Xcode Command Line Tools (`swift`) and Python 3.9+.
+Requirements: macOS 14+ (Sonoma or later) and Python 3.9+ (stdlib only; Xcode Command Line Tools required only when building from source).
+
+### Option 1: Prebuilt Universal Binary DMG (`arm64` + `x86_64`)
+Download `AgentHub-0.8.0-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
+
+```sh
+xattr -cr /Applications/AgentHub.app
+```
+
+### Option 2: Homebrew Cask (Tap-ready)
+A ready-to-use Cask definition is provided at [`packaging/homebrew/Casks/agenthub.rb`](packaging/homebrew/Casks/agenthub.rb).
+
+### Option 3: Build from Source (Recommended for CLI + Antigravity Plugin)
 
 ```sh
 ./install.sh
 ```
 
-This generates `providers/registry.json`, builds and installs `/Applications/AgentHub.app`, sets up `~/.local/bin/agenthub`, syncs the Antigravity plugin, and runs `agenthub doctor`.
+This generates `providers/registry.json`, builds and installs `/Applications/AgentHub.app`, sets up `~/.local/bin/agenthub`, syncs the Antigravity plugin, and runs `agenthub doctor`. To package your own Universal Binary DMG:
+
+```sh
+./packaging/build-dmg.sh
+```
 
 ## CLI Highlights
 
@@ -81,6 +113,7 @@ python3 scripts/test-hub.py
 - `providers/` — Declarative `schema_version: 1` manifests & generated `registry.json`.
 - `Sources/AgentHubCore/` — Zero-copy native local log scanners, `ScanCache`, and `ProviderRegistry`.
 - `Sources/AgentHub/` — macOS Menu Bar + Dock app, `StudioWindow` dual-theme WebView host, `--golden-test`.
-- `hub/` — Python 3.9+ zero-dep orchestration engine (`providers.py`, `pricing.py`, `worktree.py`, `adapters.py`, `telemetry.py`, `orchestrator.py`, `server.py`, `mcp_server.py`, `cli.py`, `db.py`, `events.py`).
-- `hub/web/` — Zero-build modular offline Cockpit (`index.html` + `assets/tokens.css`, `app.css`, `api.js`, `worktree.js`, `ui.js`, `app.js`).
+- `hub/` — Python 3.9+ zero-dep orchestration engine (`providers.py`, `pricing.py`, `worktree.py`, `adapters.py`, `telemetry.py`, `orchestrator.py`, `longrun.py`, `watchdog.py`, `handoff.py`, `server.py`, `mcp_server.py`, `cli.py`, `db.py`, `events.py`).
+- `hub/web/` — Zero-build modular offline Cockpit (`index.html` + `assets/tokens.css`, `app.css`, `api.js`, `worktree.js`, `ui.js`, `markdown.js`, `topology.js`, `app.js`).
 - `tests/fixtures/` — Synthetic golden logs for Swift and declarative providers (zero personal data).
+- `.github/workflows/ci.yml` — macOS CI pipeline running golden tests, manifest validation, and Python test suite.

@@ -472,3 +472,91 @@ textarea.ctl { resize: vertical; min-height: 88px; line-height: 1.5; }
   .insp-controls { grid-template-columns: 1fr; }
   .run-pill-select { max-width: 170px; }
 }
+
+/* Context Watchdog & Handoff Sidecar (v0.8) */
+.wd-mini-badge {
+  font-size: 9.5px; font-weight: 700; padding: 1px 5px; border-radius: 99px;
+  line-height: 1.25; flex-shrink: 0;
+}
+.wd-mini-badge.red { color: var(--err-text); background: var(--err-bg); border: 1px solid rgba(239, 68, 68, 0.35); }
+.wd-mini-badge.yellow { color: var(--warn-text); background: var(--warn-bg); border: 1px solid rgba(245, 158, 11, 0.4); }
+
+.wd-section {
+  background: var(--surface); border: 1px solid var(--border); border-radius: var(--radius);
+  padding: 16px 18px; margin-bottom: 14px; box-shadow: var(--shadow-sm);
+  display: flex; flex-direction: column; gap: 10px;
+}
+.wd-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+.wd-head-left { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; min-width: 0; }
+.wd-head-right { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+.wd-head-title { font-size: 14.5px; font-weight: 700; color: var(--text); }
+.wd-tip {
+  font-size: 11.5px; color: var(--text-2); background: var(--cyan-bg);
+  border: 1px solid var(--border); border-radius: 8px; padding: 6px 10px; line-height: 1.45;
+}
+.wd-tip code {
+  font-family: var(--mono); font-size: 11px; font-weight: 600; color: var(--cyan);
+  background: var(--surface); padding: 0 5px; border-radius: 4px; border: 1px solid var(--border);
+}
+.wd-filters { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wd-chip {
+  border: 1px solid var(--border); background: var(--surface-2); color: var(--muted);
+  border-radius: 99px; padding: 3px 9px; font: inherit; font-size: 11px; font-weight: 550; cursor: pointer;
+}
+.wd-chip:hover { color: var(--text); border-color: var(--border-strong); }
+.wd-chip.active { background: var(--text); color: var(--bg); border-color: transparent; }
+.wd-list { display: flex; flex-direction: column; gap: 8px; }
+.wd-empty { font-size: 12px; color: var(--muted); padding: 12px; text-align: center; background: var(--surface-2); border-radius: 9px; border: 1px dashed var(--border); }
+.wd-foot { display: flex; align-items: center; justify-content: space-between; gap: 8px; padding-top: 2px; }
+
+.wd-card {
+  background: var(--surface-2); border: 1px solid var(--border); border-radius: 11px;
+  padding: 11px 13px; display: flex; flex-direction: column; gap: 7px;
+}
+.wd-card.red { border-color: rgba(239, 68, 68, 0.45); background: color-mix(in srgb, var(--err-bg) 35%, var(--surface-2)); }
+.wd-card.yellow { border-color: rgba(245, 158, 11, 0.45); background: color-mix(in srgb, var(--warn-bg) 30%, var(--surface-2)); }
+.wd-card-top { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; }
+.wd-card-title-wrap { display: flex; align-items: center; gap: 7px; min-width: 0; flex-wrap: wrap; }
+.wd-light { width: 8px; height: 8px; border-radius: 50%; flex: 0 0 8px; background: var(--ok); }
+.wd-light.yellow { background: var(--warn); box-shadow: 0 0 7px var(--warn); }
+.wd-light.red { background: var(--err); box-shadow: 0 0 8px var(--err); animation: pulse 1.2s infinite; }
+.wd-title { font-size: 13px; font-weight: 650; color: var(--text); max-width: 290px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.wd-proj-tag {
+  font-size: 10.5px; font-weight: 600; color: var(--indigo); background: var(--indigo-bg);
+  border: 1px solid var(--border); padding: 1px 7px; border-radius: 99px;
+}
+.wd-chain-tag {
+  font-size: 10px; font-weight: 600; color: var(--cyan); background: var(--cyan-bg);
+  border: 1px solid var(--border); padding: 1px 6px; border-radius: 99px;
+}
+.wd-busy-tag { font-size: 10px; font-weight: 650; color: var(--ok-text); background: var(--ok-bg); padding: 1px 6px; border-radius: 99px; }
+.wd-muted-tag { font-size: 10px; color: var(--muted); background: var(--surface-3); padding: 1px 6px; border-radius: 99px; }
+.wd-ho-badge { font-size: 10.5px; font-weight: 600; padding: 2px 8px; border-radius: 99px; border: 1px solid var(--border); color: var(--muted); background: var(--surface); }
+.wd-ho-badge.ready { color: var(--ok-text); background: var(--ok-bg); border-color: rgba(16, 185, 129, 0.3); }
+.wd-ho-badge.warn { color: var(--warn-text); background: var(--warn-bg); border-color: rgba(245, 158, 11, 0.35); }
+.wd-ho-badge.running { color: var(--cyan); background: var(--cyan-bg); }
+.wd-ho-badge.err { color: var(--err-text); background: var(--err-bg); }
+
+.wd-meter-row { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+.wd-meter-bg { flex: 1 1 120px; min-width: 100px; height: 6px; border-radius: 99px; background: var(--surface-hover); overflow: hidden; }
+.wd-meter-fg { height: 100%; border-radius: 99px; transition: width 0.3s ease; }
+.wd-meter-txt { font-size: 11px; color: var(--muted); font-family: var(--mono); font-variant-numeric: tabular-nums; white-space: nowrap; }
+.wd-reason { font-size: 11.5px; font-weight: 550; }
+.wd-reason.red { color: var(--err-text); }
+.wd-reason.yellow { color: var(--warn-text); }
+.wd-card-actions { display: flex; align-items: center; justify-content: space-between; gap: 8px; flex-wrap: wrap; padding-top: 2px; }
+.wd-btn-group { display: flex; align-items: center; gap: 6px; flex-wrap: wrap; }
+.wd-link-sel {
+  font: inherit; font-size: 11px; color: var(--text-2); background: var(--surface);
+  border: 1px solid var(--border); border-radius: 7px; padding: 3px 7px; max-width: 190px;
+}
+.wd-cfg-section { background: var(--surface-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+.ho-prompt-box {
+  font-family: var(--mono); font-size: 11.5px; color: var(--text);
+  background: var(--cyan-bg); border: 1px solid var(--border); border-radius: 8px;
+  padding: 9px 11px; line-height: 1.5; user-select: all;
+}
+.ho-md-view {
+  max-height: 48vh; overflow-y: auto; background: var(--surface-2);
+  border: 1px solid var(--border); border-radius: 10px; padding: 14px 16px;
+}

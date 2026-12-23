@@ -1,10 +1,11 @@
 import AppKit
 import Combine
 import SwiftUI
+import UserNotifications
 import AgentHubCore
 
 @MainActor
-final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
+final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
     private let model = AppModel()
     private let daemon = DaemonManager()
     private lazy var studio = StudioWindowController(daemon: daemon)
@@ -16,6 +17,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
     private var cancellables: Set<AnyCancellable> = []
     private var hubPollTimer: Timer?
     private var currentPollInterval: TimeInterval = 0
+    private var notificationsEnabled = false
 
     private lazy var idleStatusImage: NSImage = Self.makeMenubarIcon(active: false)
     private lazy var activeStatusImage: NSImage = Self.makeMenubarIcon(active: true)
@@ -28,6 +30,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         installKeyMonitor()
         observeApps()
         observeModel()
+        configureNotifications()
 
         hotKey = HotKey(keyCode: HotKey.space, modifiers: HotKey.option) { [weak self] in
             self?.togglePopover()
@@ -219,6 +222,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
 
         if model.activeRunsCount > 0 {
             button.title = " ⚡\(model.activeRunsCount)"
+        } else if model.watchdogRedCount > 0 {
+            button.title = " 🔴\(model.watchdogRedCount)"
+        } else if model.watchdogYellowCount > 0 {
+            button.title = " 🟡\(model.watchdogYellowCount)"
         } else if model.cooldownCount > 0 {
             button.title = " ⚠\(model.readyExternalCount)"
         } else if model.readyExternalCount > 0 {
@@ -231,6 +238,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
         if model.hubConnected {
             parts.append("CLI 就绪 \(model.readyExternalCount)")
             if model.activeRunsCount > 0 { parts.append("运行中 \(model.activeRunsCount)") }
+            if model.watchdogRedCount > 0 { parts.append("上下文红灯 \(model.watchdogRedCount)") }
+            else if model.watchdogYellowCount > 0 { parts.append("上下文黄灯 \(model.watchdogYellowCount)") }
             if model.cooldownCount > 0 { parts.append("冷却 \(model.cooldownCount)") }
             if let q = model.lowestQuotaPercent {
                 parts.append(String(format: "最低剩余额度 %.0f%%", q))
@@ -388,5 +397,73 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate {
             .receive(on: RunLoop.main)
             .sink { [weak self] _ in self?.updateStatusItemDisplay() }
             .store(in: &cancellables)
+
+        Publishers.CombineLatest(model.$watchdogRedCount, model.$watchdogYellowCount)
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _, _ in self?.updateStatusItemDisplay() }
+            .store(in: &cancellables)
+
+        model.$pendingNotificationAlert
+            .receive(on: RunLoop.main)
+            .sink { [weak self] alert in
+                guard let self, let alert else { return }
+                self.deliverWatchdogNotification(alert)
+                self.model.consumePendingNotification()
+            }
+            .store(in: &cancellables)
+    }
+
+    // MARK: Native macOS Notifications (guarded for .app bundle only)
+
+    private func configureNotifications() {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let center = UNUserNotificationCenter.current()
+        center.delegate = self
+        center.requestAuthorization(options: [.alert, .sound]) { [weak self] granted, _ in
+            Task { @MainActor in
+                self?.notificationsEnabled = granted
+            }
+        }
+    }
+
+    private func deliverWatchdogNotification(_ alert: HubWatchdogTopAlertDTO) {
+        guard notificationsEnabled, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        let content = UNMutableNotificationContent()
+        let isRed = alert.alert_level == "red"
+        let tokK = Int((alert.context_tokens ?? 0) / 1000)
+        content.title = "Antigravity \(isRed ? "红灯预警" : "黄灯提醒") (\(tokK)K tokens)"
+        let proj = alert.project_name ?? ""
+        let title = alert.title ?? String(alert.conversation_id.prefix(8))
+        content.subtitle = proj.isEmpty ? title : "\(proj) · \(title)"
+        let reason = alert.reasons?.first ?? "上下文水位偏高"
+        let ho = (alert.handoff_ready == true) ? "交接单已备好，点击打开指挥舱一键交接" : "后台正在准备增量交接单"
+        content.body = "\(reason)。\(ho)"
+        content.sound = .default
+
+        let req = UNNotificationRequest(
+            identifier: "agenthub.wd.\(alert.conversation_id).\(alert.alert_level ?? "y")",
+            content: content,
+            trigger: nil
+        )
+        UNUserNotificationCenter.current().add(req, withCompletionHandler: nil)
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        willPresent notification: UNNotification,
+        withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
+    ) {
+        completionHandler([.banner, .sound])
+    }
+
+    nonisolated func userNotificationCenter(
+        _ center: UNUserNotificationCenter,
+        didReceive response: UNNotificationResponse,
+        withCompletionHandler completionHandler: @escaping () -> Void
+    ) {
+        Task { @MainActor in
+            self.studio.show()
+        }
+        completionHandler()
     }
 }

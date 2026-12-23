@@ -1,4 +1,4 @@
-"""Agent Hub v0.7 unified orchestration, long-running/loop engine, declarative provider registry, telemetry, Studio server, and MCP engine."""
+"""Agent Hub v0.8 unified orchestration, context watchdog/handoff, long-running/loop engine, declarative provider registry, telemetry, Studio server, and MCP engine."""
 
 from __future__ import annotations
 
@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from . import providers as _providers
 
-VERSION = "0.7.0"
+VERSION = "0.8.0"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17890
 

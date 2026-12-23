@@ -17,3 +17,6 @@ chmod 0755 "$DEST.new/bin/agenthub-mcp"
 rm -rf "$DEST"
 mv "$DEST.new" "$DEST"
 echo "installed Antigravity plugin -> $DEST"
+if pgrep -f 'hub\.mcp_server' >/dev/null 2>&1; then
+  echo "note: running hub.mcp_server detected; reload Antigravity MCP or restart Antigravity to refresh updated tool schemas."
+fi

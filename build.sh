@@ -30,7 +30,12 @@ if [ -f "scripts/generate-provider-registry.py" ]; then
 fi
 
 BUILD_DIR="${AGENTHUB_BUILD_DIR:-${TMPDIR:-/tmp}/agenthub-swift-build}"
-swift build -c release --scratch-path "$BUILD_DIR"
+ARCH_FLAGS=""
+if [ "${AGENTHUB_UNIVERSAL:-0}" = "1" ]; then
+  ARCH_FLAGS="--arch arm64 --arch x86_64"
+fi
+# shellcheck disable=SC2086
+swift build -c release $ARCH_FLAGS --scratch-path "$BUILD_DIR"
 
 BINARY="$(find "$BUILD_DIR" -type f -path '*Products/Release/AgentHub' -perm -111 | head -n 1)"
 if [ -z "$BINARY" ]; then
@@ -56,7 +61,12 @@ bundle() {
     cp -R providers "$1/Contents/Resources/providers"
   fi
   printf 'APPL????' > "$1/Contents/PkgInfo"
-  codesign --force --sign - "$1" 2>/dev/null
+  SIGN_ID="${AGENTHUB_SIGN_IDENTITY:--}"
+  if [ "$SIGN_ID" = "-" ]; then
+    codesign --force --sign - "$1" 2>/dev/null
+  else
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$1"
+  fi
 }
 
 case "${1:-}" in

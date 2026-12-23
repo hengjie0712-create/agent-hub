@@ -12,17 +12,24 @@ for cand in \
 done
 [ -n "$PY" ] || PY="$(command -v python3)"
 
-if [ -d "/Applications/AgentHub.app/Contents/Resources/hub" ]; then
+SCRIPT_DIR="$(cd "$(dirname "$0")" && pwd)"
+REPO_ROOT="$(cd "${SCRIPT_DIR}/../.." 2>/dev/null && pwd || true)"
+
+if [ -n "${AGENTHUB_HOME:-}" ] && [ -d "${AGENTHUB_HOME}/hub" ]; then
+  HUB_PARENT="${AGENTHUB_HOME}"
+elif [ -d "/Applications/AgentHub.app/Contents/Resources/hub" ]; then
   HUB_PARENT="/Applications/AgentHub.app/Contents/Resources"
-elif [ -d "${HOME}/Desktop/Agent Hub/hub" ]; then
-  HUB_PARENT="${HOME}/Desktop/Agent Hub"
+elif [ -n "${REPO_ROOT}" ] && [ -d "${REPO_ROOT}/hub" ]; then
+  HUB_PARENT="${REPO_ROOT}"
+elif [ -d "${HOME}/.agenthub/hub" ]; then
+  HUB_PARENT="${HOME}/.agenthub"
 else
   echo "Agent Hub engine not found" >&2
   exit 1
 fi
 
-export PYTHONPATH="${HUB_PARENT}${PYTHONPATH:+:$PYTHONPATH}"
+export PYTHONPATH="${HUB_PARENT}"
 if [ -x "/Applications/AgentHub.app/Contents/MacOS/AgentHub" ]; then
   export AGENTHUB_BIN="/Applications/AgentHub.app/Contents/MacOS/AgentHub"
 fi
-exec "$PY" -m hub.mcp_server
+exec "$PY" -s -m hub.mcp_server

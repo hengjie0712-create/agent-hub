@@ -393,54 +393,80 @@ def test_unified_quota_and_3tier_sorting() -> None:
 
 def test_events_and_sse_server() -> None:
     from hub import events
-    from hub.server import HubHTTPServer, HubHandler
+    from hub.db import append_event, init_db
+    from hub.server import HubHTTPServer, HubHandler, get_or_create_auth_token
 
-    q = events.subscribe(maxsize=2)
-    try:
-        events.publish("run_update", {"n": 1})
-        events.publish("run_update", {"n": 2})
-        events.publish("run_update", {"n": 3})
-        assert [q.get_nowait()["data"]["n"], q.get_nowait()["data"]["n"]] == [2, 3]
-    finally:
-        events.unsubscribe(q)
+    with tempfile.TemporaryDirectory(prefix="agenthub_sse_") as tmp:
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp, "AGENTHUB_DISABLE_WATCHDOG": "1", "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
+            init_db(Path(tmp) / "hub.db")
+            q = events.subscribe(maxsize=2)
+            try:
+                events.publish("run_update", {"n": 1})
+                events.publish("run_update", {"n": 2})
+                events.publish("run_update", {"n": 3})
+                assert [q.get_nowait()["data"]["n"], q.get_nowait()["data"]["n"]] == [2, 3]
+            finally:
+                events.unsubscribe(q)
 
-    server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
-    port = server.server_address[1]
-    threading.Thread(target=server.serve_forever, daemon=True).start()
-    received = []
-    err = []
+            token = get_or_create_auth_token()
+            server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            received = []
+            err = []
 
-    def reader() -> None:
-        try:
-            with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as resp:
-                for _ in range(12):
+            def reader() -> None:
+                try:
+                    url = f"http://127.0.0.1:{port}/api/events?token={urllib.parse.quote(token)}"
+                    with urllib.request.urlopen(url, timeout=5) as resp:
+                        for _ in range(12):
+                            line = resp.readline().decode("utf-8")
+                            if not line:
+                                break
+                            received.append(line.strip())
+                            if '"sse_ok": true' in line or '"sse_ok":true' in line:
+                                break
+                except Exception as exc:
+                    err.append(exc)
+
+            rt = threading.Thread(target=reader, daemon=True)
+            rt.start()
+            time.sleep(0.25)
+            events.publish("run_update", {"sse_ok": True})
+            rt.join(timeout=3.0)
+
+            # Verify Last-Event-ID replay returns previously persisted event with zero race
+            append_event("run_update", {"replay_ok": True}, origin_pid=os.getpid() + 999, db=Path(tmp) / "hub.db")
+            replayed = []
+            req = urllib.request.Request(
+                f"http://127.0.0.1:{port}/api/events?token={urllib.parse.quote(token)}",
+                headers={"Last-Event-ID": "0"},
+            )
+            with urllib.request.urlopen(req, timeout=5) as resp:
+                for _ in range(25):
                     line = resp.readline().decode("utf-8")
                     if not line:
                         break
-                    received.append(line.strip())
-                    if '"sse_ok": true' in line or '"sse_ok":true' in line:
+                    replayed.append(line.strip())
+                    if "replay_ok" in line:
                         break
-        except Exception as exc:
-            err.append(exc)
 
-    rt = threading.Thread(target=reader, daemon=True)
-    rt.start()
-    time.sleep(0.25)
-    events.publish("run_update", {"sse_ok": True})
-    rt.join(timeout=3.0)
-    server.shutdown()
-    server.server_close()
-    assert not err and "event: hello" in "\n".join(received) and "sse_ok" in "\n".join(received)
-    print("✓ SSE broker, /api/events handshake, live event delivery, and clean shutdown passed")
+            server.shutdown()
+            server.server_close()
+            assert not err and "event: hello" in "\n".join(received) and "sse_ok" in "\n".join(received)
+            assert "replay_ok" in "\n".join(replayed), f"Last-Event-ID replay missing: {replayed}"
+    print("✓ SSE broker, /api/events handshake, live event delivery, Last-Event-ID replay, and clean shutdown passed")
 
 
 def test_http_api_and_cli() -> None:
     from hub.db import init_db
-    from hub.server import HubHTTPServer, HubHandler
+    from hub.server import HubHTTPServer, HubHandler, get_or_create_auth_token
 
     with tempfile.TemporaryDirectory(prefix="agenthub_http_") as tmp:
         init_db(Path(tmp) / "hub.db")
-        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp}):
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp, "AGENTHUB_DISABLE_WATCHDOG": "1", "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
+            token = get_or_create_auth_token()
+            auth_headers = {"X-AgentHub-Token": token}
             server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
             port = server.server_address[1]
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -449,34 +475,66 @@ def test_http_api_and_cli() -> None:
                 with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
                     html = resp.read().decode("utf-8")
                     assert "Agent Hub" in html and "/assets/tokens.css" in html and "/assets/app.js" in html
+                    assert f'<meta name="agenthub-token" content="{token}" />' in html
                 with urllib.request.urlopen(f"{base}/assets/tokens.css", timeout=5) as resp:
                     css = resp.read().decode("utf-8")
                     assert 'data-theme="dark"' in css and 'data-theme="light"' in css
                 with urllib.request.urlopen(f"{base}/assets/api.js", timeout=5) as resp:
                     js = resp.read().decode("utf-8")
-                    assert "EventSource" in js
+                    assert "EventSource" in js and "X-AgentHub-Token" in js
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    assert data["ok"] is True and data["version"] == "0.7.0", data
+                    assert data["ok"] is True and data["version"] == "0.8.0", data
                 with urllib.request.urlopen(f"{base}/assets/markdown.js", timeout=5) as resp:
                     assert "AgentHubMD" in resp.read().decode("utf-8")
                 with urllib.request.urlopen(f"{base}/assets/topology.js", timeout=5) as resp:
                     assert "AgentHubTopology" in resp.read().decode("utf-8")
-                with urllib.request.urlopen(f"{base}/api/providers", timeout=5) as resp:
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/api/providers", headers=auth_headers), timeout=5) as resp:
                     pdata = json.loads(resp.read().decode("utf-8"))
                     assert pdata["schemaVersion"] == 1 and len(pdata["providers"]) == 10
                 with urllib.request.urlopen(f"{base}/v1/limits?tier=core", timeout=20) as resp:
                     lim = json.loads(resp.read().decode("utf-8"))
                     assert lim["schemaVersion"] == "1" and len(lim["providers"]) == 1
                     assert lim["providers"][0]["id"] == "antigravity"
-                # Verify /v1/limits rejects non-localhost Host
-                bad_req = urllib.request.Request(f"{base}/v1/limits", headers={"Host": "evil.example"})
-                try:
-                    urllib.request.urlopen(bad_req, timeout=5)
-                    raise AssertionError("expected 403 for bad Host")
-                except urllib.error.HTTPError as he:
-                    assert he.code == 403
-                with urllib.request.urlopen(f"{base}/api/worktrees", timeout=5) as resp:
+                # Security gate checks
+                def expect_status(req_obj: urllib.request.Request, code: int, label: str) -> None:
+                    try:
+                        urllib.request.urlopen(req_obj, timeout=5)
+                        raise AssertionError(f"expected HTTP {code} for {label}")
+                    except urllib.error.HTTPError as he:
+                        assert he.code == code, f"{label}: expected {code}, got {he.code}"
+
+                expect_status(urllib.request.Request(f"{base}/v1/limits", headers={"Host": "evil.example"}), 403, "bad Host /v1/limits")
+                expect_status(urllib.request.Request(f"{base}/api/health", headers={"Host": "evil.example"}), 403, "bad Host /api/health")
+                expect_status(urllib.request.Request(f"{base}/api/overview"), 401, "unauth GET /api/overview")
+                expect_status(
+                    urllib.request.Request(f"{base}/api/runs/start", data=b"{}", method="POST", headers={"Content-Type": "application/json"}),
+                    401, "unauth POST /api/runs/start",
+                )
+                expect_status(
+                    urllib.request.Request(
+                        f"{base}/api/runs/start", data=b"{}", method="POST",
+                        headers={"Content-Type": "application/json", "X-AgentHub-Token": token, "Origin": "https://evil.example"},
+                    ),
+                    403, "cross-origin POST",
+                )
+                expect_status(
+                    urllib.request.Request(
+                        f"{base}/api/runs/start", data=b"{}", method="POST",
+                        headers={"Content-Type": "application/json", "X-AgentHub-Token": token, "Sec-Fetch-Site": "cross-site"},
+                    ),
+                    403, "cross-site Sec-Fetch-Site POST",
+                )
+                expect_status(
+                    urllib.request.Request(
+                        f"{base}/api/runs/start", data=b"{}", method="POST",
+                        headers={"Content-Type": "text/plain", "X-AgentHub-Token": token},
+                    ),
+                    415, "non-JSON Content-Type POST",
+                )
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/api/overview", headers=auth_headers), timeout=20) as resp:
+                    assert resp.status == 200
+                with urllib.request.urlopen(urllib.request.Request(f"{base}/api/worktrees", headers=auth_headers), timeout=5) as resp:
                     assert isinstance(json.loads(resp.read().decode("utf-8"))["worktrees"], list)
                 with urllib.request.urlopen(f"{base}/api/icon/gemini", timeout=5) as resp:
                     assert "image/" in resp.headers.get("Content-Type", "")
@@ -493,7 +551,7 @@ def test_http_api_and_cli() -> None:
         ):
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=20)
             assert proc.returncode == 0, f"{cmd} failed: {proc.stderr}"
-    print("✓ HTTP API (v0.6.0, /assets/*, /api/providers, /v1/limits, /api/worktrees) and CLI passed")
+    print("✓ HTTP API (v0.8.0, auth/CSRF gate, /assets/*, /api/providers, /v1/limits, /api/worktrees) and CLI passed")
 
 
 def test_mcp_stdio_concurrent() -> None:
@@ -532,7 +590,7 @@ def test_cross_process_events_and_longrun() -> None:
 
     with tempfile.TemporaryDirectory(prefix="agenthub_v07_") as tmp:
         db = Path(tmp) / "hub.db"
-        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp}):
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp, "AGENTHUB_DISABLE_WATCHDOG": "1", "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
             init_db(db)
 
             # 1. Reconcile must NOT kill a live owner_pid even with an old updated_at, nor a paused run
@@ -564,6 +622,8 @@ def test_cross_process_events_and_longrun() -> None:
                 assert "--max-steps" in argv_std and "--max-steps" not in argv_lng
 
             # 3. Cross-process SQLite event bus reaches SSE tailer from a different origin_pid
+            from hub.server import get_or_create_auth_token
+            sse_token = get_or_create_auth_token()
             server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
             port = server.server_address[1]
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -571,7 +631,8 @@ def test_cross_process_events_and_longrun() -> None:
 
             def sse_reader() -> None:
                 try:
-                    with urllib.request.urlopen(f"http://127.0.0.1:{port}/api/events", timeout=5) as resp:
+                    url = f"http://127.0.0.1:{port}/api/events?token={urllib.parse.quote(sse_token)}"
+                    with urllib.request.urlopen(url, timeout=5) as resp:
                         for _ in range(15):
                             ln = resp.readline().decode("utf-8")
                             if not ln:
@@ -630,6 +691,370 @@ def test_cross_process_events_and_longrun() -> None:
     print("✓ v0.7 cross-process SQLite SSE, safe reconcile, long-run caps, loop steer/stop_marker, and guardrails passed")
 
 
+def _make_fake_agy_db(root: Path, rows: list) -> None:
+    db_file = root / "conversation_summaries.db"
+    conn = sqlite3.connect(str(db_file))
+    conn.execute(
+        """
+        CREATE TABLE conversation_summaries (
+            conversation_id TEXT PRIMARY KEY,
+            title TEXT NOT NULL DEFAULT '',
+            preview TEXT NOT NULL DEFAULT '',
+            step_count INTEGER NOT NULL DEFAULT 0,
+            last_modified_time datetime NOT NULL,
+            workspace_uris TEXT NOT NULL DEFAULT '[]',
+            status TEXT NOT NULL DEFAULT '',
+            project_id TEXT NOT NULL DEFAULT '',
+            parent_conversation_id TEXT NOT NULL DEFAULT '',
+            nesting_depth INTEGER NOT NULL DEFAULT 0,
+            not_fully_idle numeric NOT NULL DEFAULT false,
+            killed numeric NOT NULL DEFAULT false
+        )
+        """
+    )
+    for r in rows:
+        conn.execute(
+            """
+            INSERT INTO conversation_summaries (
+                conversation_id, title, preview, step_count, last_modified_time,
+                workspace_uris, status, project_id, parent_conversation_id,
+                nesting_depth, not_fully_idle, killed
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            r,
+        )
+    conn.commit()
+    conn.close()
+
+
+def _write_jsonl(path: Path, objs: list, trailing_partial: str = "") -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    text = "\n".join(json.dumps(o, ensure_ascii=False) for o in objs) + "\n" + trailing_partial
+    path.write_text(text, encoding="utf-8")
+
+
+def test_watchdog_incremental_and_checkpoint() -> None:
+    from hub.db import get_watchdog_session, init_db, list_watchdog_sessions, update_watchdog_config
+    from hub.watchdog import poll_once
+
+    with tempfile.TemporaryDirectory(prefix="agenthub_wd_") as tmp:
+        data_dir = Path(tmp) / "data"
+        agy_root = Path(tmp) / "agy"
+        data_dir.mkdir()
+        agy_root.mkdir()
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        cid = "11111111-aaaa-bbbb-cccc-111111111111"
+        sub_cid = "22222222-aaaa-bbbb-cccc-222222222222"
+
+        _make_fake_agy_db(agy_root, [
+            (cid, "Main Session", "", 20, now_str, '["file:///Users/test/ProjectA"]', "IDLE", "proj-a", "", 0, 0, 0),
+            (sub_cid, "Subagent", "", 5, now_str, '["file:///Users/test/ProjectA"]', "IDLE", "proj-a", cid, 1, 0, 0),
+        ])
+        tpath = agy_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        t0 = now_dt - timedelta(minutes=10)
+
+        def ts(sec: int) -> str:
+            return (t0 + timedelta(seconds=sec)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        _write_jsonl(tpath, [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts(0), "content": "start"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(0), "model": "gemini-4-neon-high", "input_tokens": 120000, "cache_read_tokens": 110000, "output_tokens": 500, "tool_calls": [{"name": "read_file", "args": {"Path": "/a.py"}}]},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": ts(50), "content": "file content"},
+            # Huge gap to next USER_INPUT must NOT be counted as LLM latency!
+            {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "created_at": ts(500), "content": "continue"},
+            {"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(500), "model": "gemini-4-neon-high", "input_tokens": 40000, "cache_read_tokens": 230000, "output_tokens": 600, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}]},
+            {"step_index": 5, "type": "GENERIC", "status": "DONE", "created_at": ts(546), "content": "ok"},
+        ], trailing_partial='{"step_index": 6, "type": "PLANNER_RESPONSE"')
+
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": str(data_dir), "AGENTHUB_ANTIGRAVITY_DIR": str(agy_root), "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
+            db = data_dir / "hub.db"
+            init_db(db)
+            update_watchdog_config(db=db, auto_compress=False, yellow_tokens=220000, red_tokens=350000, notify_yellow=True, notify_red=True)
+
+            r1 = poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=False)
+            assert r1["updated"] == 1 and r1["alerts"] == 1, r1  # Yellow alert (Option B)
+            sessions = list_watchdog_sessions(db=db)
+            assert len(sessions) == 1  # subagent filtered out!
+            s = sessions[0]
+            assert s["context_tokens"] == 270000, s
+            assert s["alert_level"] == "yellow", s
+            assert s["recent_latencies"] == [50.0, 46.0], s["recent_latencies"]  # human gap ignored!
+            assert s["latest_step_index"] == 5, s  # partial trailing line safely ignored!
+
+            # Append step 6 pushing to red (360K), then verify red upgrade triggers alert
+            _write_jsonl(tpath, [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts(0), "content": "start"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(0), "model": "gemini-4-neon-high", "input_tokens": 120000, "cache_read_tokens": 110000, "output_tokens": 500, "tool_calls": [{"name": "read_file", "args": {"Path": "/a.py"}}]},
+                {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": ts(50), "content": "file content"},
+                {"step_index": 3, "type": "USER_INPUT", "status": "DONE", "created_at": ts(500), "content": "continue"},
+                {"step_index": 4, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(500), "model": "gemini-4-neon-high", "input_tokens": 40000, "cache_read_tokens": 230000, "output_tokens": 600, "tool_calls": [{"name": "run_command", "args": {"CommandLine": "ls"}}]},
+                {"step_index": 5, "type": "GENERIC", "status": "DONE", "created_at": ts(546), "content": "ok"},
+                {"step_index": 6, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(550), "model": "gemini-4-neon-high", "input_tokens": 90000, "cache_read_tokens": 270000, "output_tokens": 700, "tool_calls": [{"name": "edit_file", "args": {"Path": "/b.py"}}]},
+                {"step_index": 7, "type": "GENERIC", "status": "DONE", "created_at": ts(645), "content": "done"},
+            ])
+            r2 = poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=False)
+            assert r2["alerts"] == 1, r2  # upgraded yellow -> red
+            s2 = get_watchdog_session(cid, db=db)
+            assert s2["alert_level"] == "red" and s2["context_tokens"] == 360000, s2
+
+            # Append CHECKPOINT dropping context to 30K -> resets alert to green!
+            with open(tpath, "a", encoding="utf-8") as fh:
+                fh.write(json.dumps({"step_index": 8, "type": "CHECKPOINT", "status": "DONE", "created_at": ts(650), "content": "Summary after compact"}) + "\n")
+                fh.write(json.dumps({"step_index": 9, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts(652), "model": "gemini-4-neon-high", "input_tokens": 30000, "cache_read_tokens": 0, "output_tokens": 100}) + "\n")
+            poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=False)
+            s3 = get_watchdog_session(cid, db=db)
+            assert s3["alert_level"] == "green" and s3["last_checkpoint_step"] == 8 and s3["context_tokens"] == 30000, s3
+
+    print("✓ v0.8 watchdog incremental tailer, latency accuracy, Option B alerts, and CHECKPOINT reset passed")
+
+
+def test_handoff_sanitizer_redaction_and_chain() -> None:
+    from hub.adapters import AgentExecutionResult
+    from hub.db import init_db
+    from hub.handoff import (
+        build_handoff_prompt,
+        compress_session,
+        detect_handoff_reference,
+        distill_transcript_delta,
+        project_slug,
+        redact_secrets,
+    )
+    from hub.watchdog import link_session_parent, poll_once
+
+    raw_secret = (
+        "header Authorization: Bearer super_secret_token_123456\n"
+        "OPENAI_API_KEY=sk-proj1234567890abcdef1234567890\n"
+        "-----BEGIN RSA PRIVATE KEY-----\nMIIEpAIBAAKCAQEA\n-----END RSA PRIVATE KEY-----\n"
+    )
+    masked, cnt = redact_secrets(raw_secret)
+    assert cnt >= 3 and "super_secret_token" not in masked and "sk-proj123" not in masked and "BEGIN RSA PRIVATE KEY" not in masked, masked
+
+    with tempfile.TemporaryDirectory(prefix="agenthub_ho_") as tmp:
+        data_dir = Path(tmp) / "data"
+        agy_root = Path(tmp) / "agy"
+        data_dir.mkdir()
+        agy_root.mkdir()
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        cid_a = "aaaa1111-0000-0000-0000-000000000001"
+        cid_b = "bbbb2222-0000-0000-0000-000000000002"
+        cid_other = "cccc3333-0000-0000-0000-000000000003"
+
+        _make_fake_agy_db(agy_root, [
+            (cid_a, "Task A1", "", 15, now_str, '["file:///Users/test/Alpha"]', "IDLE", "proj-alpha", "", 0, 0, 0),
+            (cid_b, "Task A2", "", 12, now_str, '["file:///Users/test/Alpha"]', "IDLE", "proj-alpha", "", 0, 0, 0),
+            (cid_other, "Task Beta", "", 12, now_str, '["file:///Users/test/Beta"]', "IDLE", "proj-beta", "", 0, 0, 0),
+        ])
+
+        tp_a = agy_root / "brain" / cid_a / ".system_generated" / "logs" / "transcript.jsonl"
+        huge_stdout = "ok line\n" * 4000
+        _write_jsonl(tp_a, [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": now_str, "content": "Refactor auth module with key sk-abcdef1234567890abcdef"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": now_str, "input_tokens": 230000, "cache_read_tokens": 0, "output_tokens": 300, "content": "Editing auth.py now", "tool_calls": [{"name": "edit_file", "args": {"Path": "/Users/test/Alpha/auth.py"}}]},
+            {"step_index": 2, "type": "GENERIC", "status": "DONE", "created_at": now_str, "exit_code": 0, "content": huge_stdout},
+            {"step_index": 3, "type": "GENERIC", "status": "DONE", "created_at": now_str, "exit_code": 1, "content": "AssertionError: token check failed"},
+        ])
+
+        delta = distill_transcript_delta(tp_a, since_step=-1, max_chars=12000)
+        assert len(delta["delta_text"]) <= 12000
+        assert "sk-abcdef" not in delta["delta_text"]
+        assert "ok line\nok line\nok line\nok line\nok line" not in delta["delta_text"]
+        assert "/Users/test/Alpha/auth.py" in delta["touched_files"]
+        assert delta["errors"] and "AssertionError" in delta["errors"][0]
+
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": str(data_dir), "AGENTHUB_ANTIGRAVITY_DIR": str(agy_root), "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
+            db = data_dir / "hub.db"
+            init_db(db)
+            poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=False)
+
+            # Mock external compressor matching exact adapters.run_agent keyword signature (no **kw!)
+            def fake_ok_runner(aid, prompt, *, cwd=None, mode="readonly", allow_read_tools=False, model=None, idle_timeout_sec=45, max_timeout_sec=90):
+                return AgentExecutionResult(aid, True, 0, "## 1. 当前核心目标\n完成 auth 重构\n## 2. 已确认的架构与关键决策\n保持只读扫描\n## 3. 已修改 / 涉及的关键文件与进展\n- auth.py\n## 4. 未完待办（按优先级）\n1. 修复测试\n## 5. 踩过的坑与约束（新窗口务必遵守）\n- 无\n## 6. 建议新窗口首句执行动作\n先读 auth.py", "", 100, "cmd")
+
+            with patch("hub.handoff.pick_compressor_agent", return_value=("zcode", "GLM-5.3-Flash")):
+                res_a = compress_session(cid_a, manual=True, db=db, runner=fake_ok_runner)
+            assert res_a["ok"] and res_a["compress_status"] == "ready" and res_a["compressor_used"] == "zcode/GLM-5.3-Flash", res_a
+            hp_a = Path(res_a["handoff_path"])
+            assert hp_a.is_file() and project_slug("proj-alpha", "/Users/test/Alpha") in str(hp_a)
+
+            # Verify fallback when external CLI fails
+            def fake_fail_runner(aid, prompt, **kw):
+                return AgentExecutionResult(aid, False, 1, "", "boom timeout", 100, "cmd")
+
+            with patch("hub.handoff.pick_compressor_agent", return_value=("zcode", "")):
+                res_fb = compress_session(cid_a, manual=True, db=db, runner=fake_fail_runner)
+            assert res_fb["ok"] and res_fb["compress_status"] == "fallback", res_fb
+            assert hp_a.with_name("HANDOFF.prev.md").is_file()
+
+            # Auto-detect same-project relay chain A -> B
+            tp_b = agy_root / "brain" / cid_b / ".system_generated" / "logs" / "transcript.jsonl"
+            _write_jsonl(tp_b, [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": now_str, "content": build_handoff_prompt(cid_a, str(hp_a), "Task A1")},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": now_str, "input_tokens": 25000, "cache_read_tokens": 0, "output_tokens": 100},
+            ])
+            poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=False)
+            from hub.db import get_watchdog_session
+            sb = get_watchdog_session(cid_b, db=db)
+            assert sb["parent_conv_id"] == cid_a and sb["chain_depth"] == 2 and sb["chain_link_source"] == "auto", sb
+
+            # Reject cross-project manual link (Alpha -> Beta)
+            bad_link = link_session_parent(cid_other, cid_a, db=db)
+            assert not bad_link["ok"], bad_link
+            assert detect_handoff_reference(tp_b, cid_b, [{"conversation_id": cid_other}]) is None
+
+    print("✓ v0.8 handoff sanitizer, secret redaction, fallback, project isolation, and relay chain passed")
+
+
+def test_watchdog_http_api_and_mcp() -> None:
+    from hub.db import init_db
+    from hub.mcp_server import _handle_tool_call
+    from hub.server import HubHandler, HubHTTPServer
+
+    with tempfile.TemporaryDirectory(prefix="agenthub_wdapi_") as tmp:
+        data_dir = Path(tmp) / "data"
+        agy_root = Path(tmp) / "agy"
+        data_dir.mkdir()
+        agy_root.mkdir()
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        cid = "dddd4444-0000-0000-0000-000000000004"
+
+        _make_fake_agy_db(agy_root, [
+            (cid, "API Watchdog Window", "", 15, now_str, '["file:///Users/test/Gamma"]', "IDLE", "proj-gamma", "", 0, 0, 0),
+        ])
+        tp = agy_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+        _write_jsonl(tp, [
+            {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": now_str, "content": "Build feature X"},
+            {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": now_str, "input_tokens": 250000, "cache_read_tokens": 0, "output_tokens": 200, "content": "Done step 1"},
+        ])
+
+        env_patch = {
+            "AGENTHUB_DATA_DIR": str(data_dir),
+            "AGENTHUB_ANTIGRAVITY_DIR": str(agy_root),
+            "AGENTHUB_DISABLE_OSASCRIPT": "1",
+            "AGENTHUB_DISABLE_OPEN_APP": "1",
+            "AGENTHUB_DISABLE_WATCHDOG": "1",
+        }
+        with patch.dict(os.environ, env_patch):
+            init_db(data_dir / "hub.db")
+            from hub.server import get_or_create_auth_token
+            api_token = get_or_create_auth_token()
+            server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
+            port = server.server_address[1]
+            t = threading.Thread(target=server.serve_forever, daemon=True)
+            t.start()
+            try:
+                def req(method: str, path: str, body=None):
+                    data = json.dumps(body).encode("utf-8") if body is not None else None
+                    hdrs = {"X-AgentHub-Token": api_token}
+                    if data:
+                        hdrs["Content-Type"] = "application/json"
+                    r = urllib.request.Request(
+                        f"http://127.0.0.1:{port}{path}",
+                        data=data, method=method,
+                        headers=hdrs,
+                    )
+                    with urllib.request.urlopen(r, timeout=8) as resp:
+                        return json.loads(resp.read().decode("utf-8"))
+
+                # Disable auto_compress before testing explicit sync compress to avoid racing background queue
+                from hub.db import update_watchdog_config
+                update_watchdog_config(db=data_dir / "hub.db", auto_compress=False)
+
+                # Default config prefers zcode + Option B notifications enabled
+                sess = req("GET", "/api/watchdog/sessions?refresh=1")
+                assert sess["config"]["compressor_agent"] == "zcode"
+                assert sess["config"]["notify_yellow"] is True and sess["config"]["notify_red"] is True
+                assert len(sess["sessions"]) == 1 and sess["sessions"][0]["alert_level"] == "yellow"
+
+                # Update compressor agent/model
+                cfg = req("POST", "/api/watchdog/config", {"compressor_agent": "minimax", "yellow_tokens": 200000, "notify_yellow": True})
+                assert cfg["ok"] and cfg["config"]["compressor_agent"] == "minimax" and cfg["config"]["yellow_tokens"] == 200000
+
+                # Sync compress (falls back cleanly when CLI mocked unavailable)
+                with patch("hub.handoff.pick_compressor_agent", return_value=(None, "")):
+                    cmp_res = req("POST", f"/api/watchdog/sessions/{cid}/compress", {"async": False})
+                assert cmp_res["ok"] and Path(cmp_res["handoff_path"]).is_file()
+
+                ho = req("GET", f"/api/watchdog/sessions/{cid}/handoff")
+                assert ho["ok"] and ho["exists"] and "Build feature X" in ho["markdown"]
+
+                mute = req("POST", f"/api/watchdog/sessions/{cid}/mute", {"minutes": 60})
+                assert mute["ok"] and mute["session"]["muted_active"] is True
+
+                # MCP agenthub_status(action="watchdog")
+                md = _handle_tool_call("agenthub_status", {"action": "watchdog", "project_path": "/Users/test/Gamma"})
+                assert "API Watchdog Window" in md and "HANDOFF.md" in md, md
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    print("✓ v0.8 watchdog HTTP API and MCP agenthub_status(action='watchdog') passed")
+
+
+def test_orchestrator_security_and_handoff_xml() -> None:
+    from hub.handoff import build_local_fallback_handoff, distill_transcript_delta
+    from hub.orchestrator import _collect_git_diff, _is_sensitive_path, _load_files_context
+
+    # 1. Sensitive path hardening
+    assert _is_sensitive_path(Path("/repo/my_secret.py")) is True
+    assert _is_sensitive_path(Path("/repo/api_token.js")) is True
+    assert _is_sensitive_path(Path("/repo/.env.local")) is True
+    assert _is_sensitive_path(Path("/repo/auth.token")) is True
+    assert _is_sensitive_path(Path("/repo/hub/web/assets/tokens.css")) is False
+    assert _is_sensitive_path(Path("/repo/app.py")) is False
+
+    # 2. _load_files_context refuses absolute paths without project_path and redacts secrets
+    denied = _load_files_context(["/etc/hosts"], base_dir=None)
+    assert "禁止读取本地文件" in denied, denied
+
+    with tempfile.TemporaryDirectory(prefix="agenthub_sec_") as tmp:
+        repo = Path(tmp)
+        src = repo / "app.py"
+        src.write_text('KEY = "sk-proj1234567890abcdef1234567890"\n', encoding="utf-8")
+        ctx = _load_files_context(["app.py"], base_dir=str(repo))
+        assert "sk-proj1234567890" not in ctx and "[REDACTED_API_KEY]" in ctx, ctx
+
+        # 3. _collect_git_diff redacts secrets and excludes .env files
+        subprocess.run(["git", "-C", str(repo), "init", "-q"], check=True)
+        subprocess.run(["git", "-C", str(repo), "add", "app.py"], check=True)
+        env_file = repo / ".env"
+        env_file.write_text("SECRET_TOKEN=sk-envsecret9999999999999999\n", encoding="utf-8")
+        subprocess.run(["git", "-C", str(repo), "add", ".env"], check=True)
+        diff = _collect_git_diff(str(repo))
+        assert "sk-proj1234567890" not in diff and "sk-envsecret999999" not in diff, diff
+        assert "[REDACTED_API_KEY]" in diff, diff
+
+        # 4. Handoff XML tag stripping (<USER_REQUEST> / <ADDITIONAL_METADATA>)
+        tp = repo / "transcript.jsonl"
+        _write_jsonl(tp, [
+            {
+                "step_index": 0,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\n帮我做竞品分析\n</USER_REQUEST>\n<ADDITIONAL_METADATA>\nlocal time: 2026-12-23\n</ADDITIONAL_METADATA>",
+            },
+            {
+                "step_index": 1,
+                "type": "USER_INPUT",
+                "status": "DONE",
+                "content": "<USER_REQUEST>\n帮我做竞品分析\n</USER_REQUEST>",
+            },
+        ])
+        delta = distill_transcript_delta(tp, since_step=-1)
+        assert delta["user_goals"] and "帮我做竞品分析" in delta["user_goals"][0]
+        assert "<USER_REQUEST>" not in delta["delta_text"] and "<ADDITIONAL_METADATA>" not in delta["delta_text"]
+        md = build_local_fallback_handoff(
+            {"conversation_id": "conv-xml-1234", "project_name": "Test"},
+            "",
+            delta,
+        )
+        assert "- 帮我做竞品分析" in md and "<USER_REQUEST>" not in md, md
+
+    print("✓ Orchestrator security (sensitive paths, redaction, git diff) and handoff XML stripping passed")
+
+
 def main() -> int:
     test_python39_ast_compat()
     test_db_dormant_migration_and_reconcile()
@@ -643,7 +1068,11 @@ def main() -> int:
     test_http_api_and_cli()
     test_cross_process_events_and_longrun()
     test_mcp_stdio_concurrent()
-    print("ALL v0.7 TESTS PASSED")
+    test_watchdog_incremental_and_checkpoint()
+    test_handoff_sanitizer_redaction_and_chain()
+    test_watchdog_http_api_and_mcp()
+    test_orchestrator_security_and_handoff_xml()
+    print("ALL v0.8 TESTS PASSED")
     return 0
 
 
