@@ -12,7 +12,7 @@ from typing import Any, Dict, List, Optional
 
 from . import providers as _providers
 
-VERSION = "0.8.0"
+VERSION = "0.8.1"
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17890
 

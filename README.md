@@ -11,7 +11,15 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
   <img src="docs/assets/cockpit-dark.png" width="49%" alt="Agent Hub v0.8 Cockpit (Dark)" />
 </p>
 
-## What's New in v0.8
+## What's New in v0.8.1
+
+- **Context Watchdog UX & 1M-Model Thresholds**: Active-first sorting (`is_busy DESC, last_modified_at DESC`), Top 5 visible by default with fold toggle, automatic **3-day stale archival** (configurable `1–30` days), **red-only notifications & auto-compression**, and tuned **`450K / 650K`** token defaults.
+- **Clearer Cockpit Information Architecture**: Minimal global topbar, dynamic semantic headers (`舰队总控概览` / `任务消息板` / `成员配置` / `舰队拓扑关系图`), Overview deduplicated into Watchdog + Recent Runs + Fleet Quick View, and a pinned Task Context Bar (`#board-context-bar`) inside Message Board with an inline task switcher.
+- **Collapsible Core & Rich Active Fleet Sidebar**: Persisted collapse toggle for `COMMAND CORE`, plus richer `ACTIVE FLEET` cards showing model/effort, role, quota source badge (`官`/`估`), today's tokens/estimated USD, 7-day tokens, and an `MD` indicator when custom role guidance is configured.
+- **Per-Member Role Presets & Markdown Guidance**: 8 curated role preset chips, custom role naming, and an inline Markdown `system_prompt` editor/preview persisted in SQLite (`budgets.system_prompt`) and automatically injected during orchestration (`orchestrator.py` / `longrun.py`) without affecting the background watchdog compressor.
+- **Split Cloud CI**: Fast Ubuntu `python-tests` job decoupled from `macos-latest` Swift build & golden tests.
+
+## Previous Highlights (v0.8.0)
 
 - **Antigravity Context Watchdog & Sidecar Handoff**: Read-only incremental `transcript.jsonl` tailing (`hub/watchdog.py`), token/latency yellow & red hysteresis alerts, project-isolated rolling `HANDOFF.md` compression with secret redaction & local fallback (`hub/handoff.py`), `/handoff` skill, CLI (`agenthub watchdog ...`), and MCP `agenthub_status(action="watchdog")`.
 - **Local HTTP Security Gate (`auth.token` + CSRF)**: Per-install `0600` `~/.agenthub/auth.token` injected into the Cockpit UI (`X-AgentHub-Token` / `Authorization: Bearer` / `?token=` for SSE), strict `Host` / `Origin` / `Sec-Fetch-Site` enforcement on all routes, and `Content-Type: application/json` required on `POST` payloads.
@@ -61,7 +69,7 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
 Requirements: macOS 14+ (Sonoma or later) and Python 3.9+ (stdlib only; Xcode Command Line Tools required only when building from source).
 
 ### Option 1: Prebuilt Universal Binary DMG (`arm64` + `x86_64`)
-Download `AgentHub-0.8.0-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
+Download `AgentHub-0.8.1-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
 
 ```sh
 xattr -cr /Applications/AgentHub.app

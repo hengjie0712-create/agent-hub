@@ -2,6 +2,18 @@
 
 All notable changes to Agent Hub are documented in this file.
 
+## [0.8.1] - 2026-12-23
+
+### Added
+- **Per-Member Role Presets & Markdown Guidance** (`hub/db.py`, `hub/adapters.py`, `hub/orchestrator.py`, `hub/longrun.py`, `hub/server.py`, `hub/mcp_server.py`, `hub/web/assets/ui.js`, `hub/web/assets/app.js`): 8 preset role chips, custom role naming, inline Markdown `system_prompt` editor & preview persisted in `budgets.system_prompt`, exposed over HTTP & MCP, and automatically injected on member dispatch (excluded from background watchdog compression).
+- **Watchdog 3-Day Auto-Archive & Config** (`hub/db.py`, `hub/watchdog.py`, `hub/server.py`, `hub/cli.py`): configurable `archive_after_days` (`1–30`, default `3`), automatic archival of idle stale conversations (stops tailing & auto-compression while preserving `HANDOFF.md`), and immediate rescan when config changes.
+- **Collapsible `COMMAND CORE` & Rich `ACTIVE FLEET` Sidebar**: persisted collapse state for `COMMAND CORE`, richer active member cards with model/effort pill, role chip, quota source badge (`官`/`估`), today's tokens/USD cost, 7-day tokens, and `MD` indicator.
+
+### Changed
+- **Watchdog Active-First Top-5 & 1M-Model Thresholds**: sorts strictly by `is_busy DESC, last_modified_at DESC`, shows Top 5 cards by default with fold toggle, defaults to `yellow_tokens=450000` / `red_tokens=650000`, and switches notifications & background auto-compression to **red-only** by default (`notify_yellow=false`), synced across Swift menubar (`AppModel.swift`, `AppDelegate.swift`, `Views.swift`).
+- **Clearer Cockpit Information Architecture**: moved `#run-switcher` into a pinned `#board-context-bar` inside the Message Board tab, added dynamic semantic header titles (`舰队总控概览` / `任务消息板` / `成员配置` / `舰队拓扑关系图`), and reorganized Overview into Watchdog + Recent Runs + Fleet Quick View.
+- **Split Cloud CI** (`.github/workflows/ci.yml`): separated fast Ubuntu `python-tests` from `macos-latest` Swift build & golden tests and added `workflow_dispatch`.
+
 ## [0.8.0] - 2026-12-23
 
 ### Added

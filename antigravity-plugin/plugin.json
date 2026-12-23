@@ -2,7 +2,7 @@
   "name": "agent-hub",
   "displayName": "Agent Hub Orchestrator",
   "description": "Use Antigravity as the command core to orchestrate installed local AI agent CLIs (built-in 7 + declarative Gemini CLI, Aider, OpenCode, and custom manifests) with detached long-run/loop tasks, SQLite cross-process SSE, Swarm 4-tab Cockpit with animated SVG topology, full Git worktree lifecycle, cost/pace telemetry, and /v1/limits API.",
-  "version": "0.8.0",
+  "version": "0.8.1",
   "logo": "assets/logo.svg",
   "suggestedPrompts": [
     "Show the status, tier, CLI version, active runs, and remaining quota of my AI agent fleet",

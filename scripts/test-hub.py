@@ -484,7 +484,7 @@ def test_http_api_and_cli() -> None:
                     assert "EventSource" in js and "X-AgentHub-Token" in js
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    assert data["ok"] is True and data["version"] == "0.8.0", data
+                    assert data["ok"] is True and data["version"] == "0.8.1", data
                 with urllib.request.urlopen(f"{base}/assets/markdown.js", timeout=5) as resp:
                     assert "AgentHubMD" in resp.read().decode("utf-8")
                 with urllib.request.urlopen(f"{base}/assets/topology.js", timeout=5) as resp:
@@ -551,7 +551,7 @@ def test_http_api_and_cli() -> None:
         ):
             proc = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True, env=env, timeout=20)
             assert proc.returncode == 0, f"{cmd} failed: {proc.stderr}"
-    print("✓ HTTP API (v0.8.0, auth/CSRF gate, /assets/*, /api/providers, /v1/limits, /api/worktrees) and CLI passed")
+    print("✓ HTTP API (v0.8.1, auth/CSRF gate, /assets/*, /api/providers, /v1/limits, /api/worktrees) and CLI passed")
 
 
 def test_mcp_stdio_concurrent() -> None:
