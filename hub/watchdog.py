@@ -15,6 +15,7 @@ from typing import Any, Dict, List, Optional, Tuple
 
 from . import events
 from .db import (
+    archive_stale_watchdog_sessions,
     get_watchdog_config,
     get_watchdog_session,
     list_watchdog_sessions,
@@ -107,8 +108,14 @@ def _decode_workspace(workspace_uris_raw: Optional[str], project_id: str) -> Tup
     return ws_path, proj_name
 
 
-def _discover_conversations(root: Path, *, limit: int = _MAX_TRACKED_CONVS) -> List[Dict[str, Any]]:
-    """Read-only query of Antigravity conversation_summaries.db for top-level non-killed sessions."""
+def _discover_conversations(
+    root: Path,
+    *,
+    limit: int = _MAX_TRACKED_CONVS,
+    archive_after_days: int = 3,
+    now_dt: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Read-only query of Antigravity conversation_summaries.db for top-level non-killed active/recent sessions."""
     db_file = root / "conversation_summaries.db"
     if not db_file.is_file():
         return []
@@ -139,7 +146,7 @@ def _discover_conversations(root: Path, *, limit: int = _MAX_TRACKED_CONVS) -> L
             except Exception:
                 pass
 
-    cutoff = datetime.now(timezone.utc) - timedelta(hours=_LOOKBACK_HOURS)
+    cutoff = (now_dt or datetime.now(timezone.utc)) - timedelta(days=max(1, int(archive_after_days)))
     results: List[Dict[str, Any]] = []
     for r in rows:
         cid = str(r["conversation_id"] or "").strip()
@@ -382,8 +389,8 @@ def evaluate_alert_level(
     cfg: Dict[str, Any],
 ) -> Tuple[str, List[str]]:
     """Evaluates green/yellow/red traffic light with hysteresis and CHECKPOINT reset."""
-    y_tok = int(cfg.get("yellow_tokens") or 220000)
-    r_tok = int(cfg.get("red_tokens") or 350000)
+    y_tok = int(cfg.get("yellow_tokens") or 450000)
+    r_tok = int(cfg.get("red_tokens") or 650000)
     y_avg = float(cfg.get("yellow_avg_latency_sec") or 45)
     r_step = float(cfg.get("red_step_latency_sec") or 90)
     y_inf = float(cfg.get("yellow_inflight_sec") or 60)
@@ -441,7 +448,7 @@ def _should_send_alert(
     order = {"green": 0, "yellow": 1, "red": 2}
     if order.get(new_level, 0) > order.get(prev_alert_level, 0):
         if new_level == "yellow":
-            return bool(cfg.get("notify_yellow", True))
+            return bool(cfg.get("notify_yellow", False))
         if new_level == "red":
             return bool(cfg.get("notify_red", True))
 
@@ -516,7 +523,8 @@ def _should_auto_compress(
         return False
     if compress_status == "running":
         return False
-    if alert_level not in ("yellow", "red"):
+    # Red-only auto-compression to avoid wasting external CLI quota on healthy/yellow windows
+    if alert_level != "red":
         return False
     # Never waste quota compressing tiny/short conversations
     if context_tokens < _MIN_COMPRESS_TOKENS and latest_step_index < _MIN_COMPRESS_STEPS:
@@ -565,8 +573,14 @@ def poll_once(
 
         now = now_dt or datetime.now(timezone.utc)
         agy_root = root or antigravity_root()
-        discovered = _discover_conversations(agy_root, limit=_MAX_TRACKED_CONVS)
-        existing_all = list_watchdog_sessions(limit=100, db=db)
+        archive_days = max(1, min(30, int(cfg.get("archive_after_days") or 3)))
+        discovered = _discover_conversations(
+            agy_root,
+            limit=_MAX_TRACKED_CONVS,
+            archive_after_days=archive_days,
+            now_dt=now,
+        )
+        existing_all = list_watchdog_sessions(limit=200, include_archived=True, db=db)
         existing_map = {s["conversation_id"]: s for s in existing_all}
 
         updated_count = 0
@@ -693,6 +707,8 @@ def poll_once(
                 "chain_depth": chain_depth,
                 "chain_link_source": chain_src,
                 "handoff_path": prev.get("handoff_path") or (default_hp if has_handoff else ""),
+                "archived": 0,
+                "archived_at": None,
             }
             saved = upsert_watchdog_session(cid, row_data, db=db)
             existing_map[cid] = saved
@@ -741,10 +757,13 @@ def poll_once(
                 enqueue_compression(cid, db=db)
                 compress_queued += 1
 
-        if updated_count and (alerts_emitted or any_busy):
+        cutoff_iso = (now - timedelta(days=archive_days)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        archived_count = archive_stale_watchdog_sessions(cutoff_iso, db=db)
+
+        if (updated_count and (alerts_emitted or any_busy)) or archived_count:
             events.publish(
                 "watchdog_update",
-                {"updated": updated_count, "alerts": alerts_emitted, "busy": any_busy},
+                {"updated": updated_count, "alerts": alerts_emitted, "busy": any_busy, "archived": archived_count},
             )
         _DEFAULT_LAST_POLL_TS = time.time()
         return {
@@ -752,6 +771,7 @@ def poll_once(
             "updated": updated_count,
             "alerts": alerts_emitted,
             "compress_queued": compress_queued,
+            "archived": archived_count,
             "busy": any_busy,
         }
     finally:
@@ -761,10 +781,11 @@ def poll_once(
 def get_watchdog_summary(db: Optional[Path] = None) -> Dict[str, Any]:
     """Fast summary embedded into /api/overview and Swift Menubar Popover."""
     cfg = get_watchdog_config(db=db)
+    notify_yellow = bool(cfg.get("notify_yellow", False))
     sessions = list_watchdog_sessions(limit=50, db=db)
     red_sessions = [s for s in sessions if s.get("alert_level") == "red" and not s.get("muted_active")]
     yellow_sessions = [s for s in sessions if s.get("alert_level") == "yellow" and not s.get("muted_active")]
-    top_pool = red_sessions or yellow_sessions
+    top_pool = (red_sessions or yellow_sessions) if notify_yellow else red_sessions
     top_alert: Optional[Dict[str, Any]] = None
     if top_pool:
         s = top_pool[0]
@@ -791,6 +812,8 @@ def get_watchdog_summary(db: Optional[Path] = None) -> Dict[str, Any]:
         "redCount": len(red_sessions),
         "yellowCount": len(yellow_sessions),
         "trackedCount": len(sessions),
+        "notifyYellow": notify_yellow,
+        "archiveAfterDays": int(cfg.get("archive_after_days") or 3),
         "compressorAgent": cfg.get("compressor_agent") or "zcode",
         "compressorModel": cfg.get("compressor_model") or "",
         "topAlert": top_alert,
@@ -863,6 +886,14 @@ def list_watchdog_payload(
                 and int(s.get("latest_step_index") or -1) < _MIN_COMPRESS_STEPS
             ),
         })
+
+    enriched.sort(
+        key=lambda x: (
+            1 if x.get("is_busy") else 0,
+            str(x.get("last_modified_at") or ""),
+        ),
+        reverse=True,
+    )
 
     projects_list = sorted(
         projects_map.values(),

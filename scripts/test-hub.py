@@ -962,15 +962,17 @@ def test_watchdog_http_api_and_mcp() -> None:
                 from hub.db import update_watchdog_config
                 update_watchdog_config(db=data_dir / "hub.db", auto_compress=False)
 
-                # Default config prefers zcode + Option B notifications enabled
+                # Default config: zcode, 450K/650K thresholds, red-only alerts, 3-day auto-archive
                 sess = req("GET", "/api/watchdog/sessions?refresh=1")
                 assert sess["config"]["compressor_agent"] == "zcode"
-                assert sess["config"]["notify_yellow"] is True and sess["config"]["notify_red"] is True
-                assert len(sess["sessions"]) == 1 and sess["sessions"][0]["alert_level"] == "yellow"
+                assert sess["config"]["yellow_tokens"] == 450000 and sess["config"]["red_tokens"] == 650000
+                assert sess["config"]["notify_yellow"] is False and sess["config"]["notify_red"] is True
+                assert sess["config"]["archive_after_days"] == 3
+                assert len(sess["sessions"]) == 1 and sess["sessions"][0]["alert_level"] == "green"
 
-                # Update compressor agent/model
-                cfg = req("POST", "/api/watchdog/config", {"compressor_agent": "minimax", "yellow_tokens": 200000, "notify_yellow": True})
-                assert cfg["ok"] and cfg["config"]["compressor_agent"] == "minimax" and cfg["config"]["yellow_tokens"] == 200000
+                # Update compressor agent/model + thresholds + archive_after_days
+                cfg = req("POST", "/api/watchdog/config", {"compressor_agent": "minimax", "yellow_tokens": 200000, "notify_yellow": False, "archive_after_days": 5})
+                assert cfg["ok"] and cfg["config"]["compressor_agent"] == "minimax" and cfg["config"]["yellow_tokens"] == 200000 and cfg["config"]["archive_after_days"] == 5
 
                 # Sync compress (falls back cleanly when CLI mocked unavailable)
                 with patch("hub.handoff.pick_compressor_agent", return_value=(None, "")):
@@ -991,6 +993,83 @@ def test_watchdog_http_api_and_mcp() -> None:
                 server.server_close()
 
     print("✓ v0.8 watchdog HTTP API and MCP agenthub_status(action='watchdog') passed")
+
+
+def test_watchdog_active_first_archive_and_red_only() -> None:
+    from hub.db import get_watchdog_config, init_db, list_watchdog_sessions
+    from hub.watchdog import get_watchdog_summary, poll_once
+
+    with tempfile.TemporaryDirectory(prefix="agenthub_wd_ux_") as tmp:
+        data_dir = Path(tmp) / "data"
+        agy_root = Path(tmp) / "agy"
+        data_dir.mkdir()
+        agy_root.mkdir()
+        now_dt = datetime.now(timezone.utc)
+        now_str = now_dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+        t_1d = (now_dt - timedelta(days=1)).isoformat(timespec="seconds").replace("+00:00", "Z")
+        t_4d = (now_dt - timedelta(days=4)).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+        cid_busy = "busy-1111-0000-0000-000000000001"
+        cid_yellow = "yell-2222-0000-0000-000000000002"
+        cid_red = "redd-3333-0000-0000-000000000003"
+        cid_stale = "oldd-4444-0000-0000-000000000004"
+
+        _make_fake_agy_db(agy_root, [
+            (cid_busy, "Active Window", "", 15, t_1d, '["file:///Users/test/P"]', "RUNNING", "proj-p", "", 0, 1, 0),
+            (cid_yellow, "Yellow 500K", "", 15, now_str, '["file:///Users/test/P"]', "IDLE", "proj-p", "", 0, 0, 0),
+            (cid_red, "Red 700K", "", 15, t_1d, '["file:///Users/test/P"]', "IDLE", "proj-p", "", 0, 0, 0),
+            (cid_stale, "Stale 4d Old", "", 15, t_4d, '["file:///Users/test/P"]', "IDLE", "proj-p", "", 0, 0, 0),
+        ])
+        for cid, tok, ts_val in (
+            (cid_busy, 120000, t_1d),
+            (cid_yellow, 500000, now_str),
+            (cid_red, 700000, t_1d),
+            (cid_stale, 750000, t_4d),
+        ):
+            tp = agy_root / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"
+            _write_jsonl(tp, [
+                {"step_index": 0, "type": "USER_INPUT", "status": "DONE", "created_at": ts_val, "content": "hi"},
+                {"step_index": 1, "type": "PLANNER_RESPONSE", "status": "DONE", "created_at": ts_val, "input_tokens": tok, "cache_read_tokens": 0, "output_tokens": 100},
+            ])
+
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": str(data_dir), "AGENTHUB_ANTIGRAVITY_DIR": str(agy_root), "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
+            db = data_dir / "hub.db"
+            init_db(db)
+            cfg = get_watchdog_config(db=db)
+            assert cfg["yellow_tokens"] == 450000 and cfg["red_tokens"] == 650000
+            assert cfg["notify_yellow"] is False and cfg["archive_after_days"] == 3
+
+            with patch("hub.watchdog.enqueue_compression") as mock_cmp:
+                res = poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=True)
+                # Only cid_red triggers alert + auto-compress (cid_yellow is silent, cid_stale is ignored/archived)
+                assert res["alerts"] == 1, res
+                assert res["compress_queued"] == 1, res
+                mock_cmp.assert_called_once()
+                assert mock_cmp.call_args[0][0] == cid_red
+
+            active = list_watchdog_sessions(db=db)
+            ids = [s["conversation_id"] for s in active]
+            assert cid_stale not in ids, f"stale session should not be listed: {ids}"
+            assert ids[0] == cid_busy, f"active busy session must be first: {ids}"
+            assert ids[1] == cid_yellow, f"most recently modified must precede older red: {ids}"
+
+            summary = get_watchdog_summary(db=db)
+            assert summary["redCount"] == 1 and summary["yellowCount"] == 1 and summary["notifyYellow"] is False
+            assert summary["topAlert"] and summary["topAlert"]["conversation_id"] == cid_red
+
+            # Also verify an already-tracked row older than 3 days gets archived by poll_once
+            from hub.db import upsert_watchdog_session
+            upsert_watchdog_session(cid_stale, {
+                "title": "Stale 4d Old", "last_modified_at": t_4d, "is_busy": 0, "alert_level": "red", "archived": 0,
+            }, db=db)
+            res2 = poll_once(db=db, root=agy_root, now_dt=now_dt, allow_compress=False)
+            assert res2["archived"] >= 1, res2
+            assert cid_stale not in [s["conversation_id"] for s in list_watchdog_sessions(db=db)]
+            all_rows = list_watchdog_sessions(db=db, include_archived=True)
+            stale_row = next(r for r in all_rows if r["conversation_id"] == cid_stale)
+            assert stale_row["archived"] is True
+
+    print("✓ v0.8 watchdog active-first sorting, 3-day auto-archive, red-only alerts/compress, and 450K/650K defaults passed")
 
 
 def test_orchestrator_security_and_handoff_xml() -> None:
@@ -1055,6 +1134,58 @@ def test_orchestrator_security_and_handoff_xml() -> None:
     print("✓ Orchestrator security (sensitive paths, redaction, git diff) and handoff XML stripping passed")
 
 
+def test_agent_persona_and_cockpit_ia() -> None:
+    from hub.adapters import apply_agent_persona
+    from hub.db import init_db, list_budgets, update_budget
+    from hub.server import HubHTTPServer, HubHandler, get_or_create_auth_token
+
+    # 1. Empty persona leaves prompt byte-for-byte unchanged
+    assert apply_agent_persona("Hello world", "zcode", {"zcode": {"role_hint": "审查", "system_prompt": ""}}) == "Hello world"
+    injected = apply_agent_persona(
+        "Audit auth flow",
+        "zcode",
+        {"zcode": {"role_hint": "安全审计", "system_prompt": "## 审查规则\n- 优先查 CSRF"}},
+    )
+    assert "安全审计" in injected and "## 审查规则" in injected and "优先查 CSRF" in injected and injected.endswith("Audit auth flow"), injected
+
+    # 2. DB + HTTP API persistence & Cockpit UI markers
+    with tempfile.TemporaryDirectory(prefix="agenthub_persona_") as tmp:
+        db = Path(tmp) / "hub.db"
+        with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp, "AGENTHUB_DISABLE_WATCHDOG": "1", "AGENTHUB_DISABLE_OSASCRIPT": "1"}):
+            init_db(db)
+            update_budget("zcode", role_hint="安全审计", system_prompt="## 审查规则\n- 优先查 CSRF", db=db)
+            b = list_budgets(db)["zcode"]
+            assert b["role_hint"] == "安全审计" and "优先查 CSRF" in b["system_prompt"], b
+
+            token = get_or_create_auth_token()
+            server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
+            port = server.server_address[1]
+            threading.Thread(target=server.serve_forever, daemon=True).start()
+            try:
+                base = f"http://127.0.0.1:{port}"
+                req = urllib.request.Request(
+                    f"{base}/api/budgets/codex",
+                    data=json.dumps({"role_hint": "红队复核", "system_prompt": "- 检查边界条件"}).encode("utf-8"),
+                    method="POST",
+                    headers={"Content-Type": "application/json", "X-AgentHub-Token": token},
+                )
+                with urllib.request.urlopen(req, timeout=5) as resp:
+                    res = json.loads(resp.read().decode("utf-8"))
+                    assert res["ok"] and res["budget"]["role_hint"] == "红队复核" and res["budget"]["system_prompt"] == "- 检查边界条件", res
+
+                with urllib.request.urlopen(f"{base}/", timeout=5) as resp:
+                    html = resp.read().decode("utf-8")
+                    assert "toggleCore()" in html and "board-context-bar" in html
+                with urllib.request.urlopen(f"{base}/assets/ui.js", timeout=5) as resp:
+                    ui_js = resp.read().decode("utf-8")
+                    assert "member-sysprompt-input" in ui_js and "ROLE_PRESETS" in ui_js and "舰队总控概览" in ui_js
+            finally:
+                server.shutdown()
+                server.server_close()
+
+    print("✓ Agent persona Markdown guidance (DB/API/injection) and Cockpit IA markers passed")
+
+
 def main() -> int:
     test_python39_ast_compat()
     test_db_dormant_migration_and_reconcile()
@@ -1071,7 +1202,9 @@ def main() -> int:
     test_watchdog_incremental_and_checkpoint()
     test_handoff_sanitizer_redaction_and_chain()
     test_watchdog_http_api_and_mcp()
+    test_watchdog_active_first_archive_and_red_only()
     test_orchestrator_security_and_handoff_xml()
+    test_agent_persona_and_cockpit_ia()
     print("ALL v0.8 TESTS PASSED")
     return 0
 

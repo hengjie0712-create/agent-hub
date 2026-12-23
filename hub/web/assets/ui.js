@@ -29,6 +29,41 @@ window.AgentHubUI = (function () {
     uninstalled: '未安装'
   };
 
+  const ROLE_PRESETS = [
+    {
+      label: '架构设计',
+      template: '## 角色：首席架构师\n- 先梳理模块边界、数据流与核心不变量，再给出最小可行改动方案。\n- 优先评估向后兼容性、扩展性与故障隔离，不轻易引入新依赖。\n- 结论使用「核心方案 / 权衡取舍 / 实施步骤」三段结构。'
+    },
+    {
+      label: '代码实现',
+      template: '## 角色：高级研发工程师\n- 严格遵循现有仓库代码风格与最小改动原则，不顺手重构无关代码。\n- 处理好边界条件、异常路径与资源回收，避免静默吞错。\n- 完成后给出改动文件清单、关键逻辑说明与验证命令。'
+    },
+    {
+      label: '独立复核 / Red Team',
+      template: '## 角色：独立红队复核官\n- 以挑刺与证伪视角审查方案或 Diff，不盲目赞同前置结论。\n- 按 **P0 阻塞 / P1 重要 / P2 建议** 分级输出，每条必须附精确位置与触发条件。\n- 没有发现问题的部分直接写「已核验无异常」，禁止空话凑字数。'
+    },
+    {
+      label: '安全审计',
+      template: '## 角色：应用安全审计师\n- 重点排查鉴权绕过、CSRF/Origin、路径穿越、命令注入、敏感文件与密钥泄露。\n- 给出可复现的攻击向量、影响范围以及最小修复补丁建议。\n- 严禁读取或回显任何真实密钥/凭据内容。'
+    },
+    {
+      label: '前端 UI / 交互',
+      template: '## 角色：前端体验工程师\n- 兼顾信息层级、亮/暗双主题对比度、防遮挡裁切与键盘可访问性。\n- 重点关注状态管理、加载骨架、错误兜底与异步刷新不丢失用户输入。\n- 避免无意义的视觉噪音，优先保持桌面工作台克制、清晰、高效率。'
+    },
+    {
+      label: '深度研究 / 检索',
+      template: '## 角色：深度研究员\n- 所有关键事实与数据必须标注来源与时间基准，明确区分「已证实事实」与「推断判断」。\n- 对比方案时使用结构化表格，突出核心差异、适用场景与潜在风险。\n- 遇到信息缺失或冲突时显式说明，禁止编造引用或指标。'
+    },
+    {
+      label: '测试与排错',
+      template: '## 角色：质量与排错专家\n- 先复现并定位根因，再提出修复方案，拒绝治标不治本的补丁。\n- 为每个修复补充最小回归测试用例，排查竞态、超时与环境隔离隐患。\n- 汇报时清晰区分「已实测通过」与「仍需人工验证」的部分。'
+    },
+    {
+      label: '文档与总结',
+      template: '## 角色：技术文档工程师\n- 用直白简洁的语言表达复杂流程，优先用列表、表格和可执行命令示例。\n- 文档口径必须与当前代码和真实版本号一致，清理过期描述。\n- 结尾附清晰的「下一步行动」或「注意事项」。'
+    }
+  ];
+
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
   }
@@ -129,6 +164,9 @@ window.AgentHubUI = (function () {
     const selected = a.id === state.selectedAgentId;
     const rem = agentQuotaPct(a);
     const dotCls = agentDotClass(a);
+    const isRich = tier === 'active';
+    const hasCustomPrompt = Boolean((a.budget?.system_prompt || '').trim());
+
     let roleTxt = '';
     if (a.activeRunCount > 0) roleTxt = `执行中 · ${a.activeRunCount} 任务`;
     else if (tier === 'uninstalled') roleTxt = '未安装';
@@ -137,7 +175,7 @@ window.AgentHubUI = (function () {
     else roleTxt = a.budget?.role_hint || a.models?.currentModel || '就绪';
 
     const barWidth = rem != null ? Math.max(0, Math.min(100, rem)) : 0;
-    const pctTxt = rem != null ? `${Math.round(rem)}%` : (tier === 'uninstalled' ? '-' : '-');
+    const pctTxt = rem != null ? `${Math.round(rem)}%` : '-';
     const quickBtn = (tier === 'active' || tier === 'dormant')
       ? `<button class="quick-long-btn" title="向它派发长任务" onclick="event.stopPropagation();window.AgentHubApp.openLauncher('${esc(a.id)}', 'long')">⚡</button>`
       : '';
@@ -145,13 +183,54 @@ window.AgentHubUI = (function () {
     if (tier === 'core' && state.watchdog?.summary) {
       const ws = state.watchdog.summary;
       if (ws.redCount > 0) wdBadge = `<span class="wd-mini-badge red" title="Antigravity 红灯窗口数">红 ${ws.redCount}</span>`;
-      else if (ws.yellowCount > 0) wdBadge = `<span class="wd-mini-badge yellow" title="Antigravity 黄灯窗口数">黄 ${ws.yellowCount}</span>`;
+      else if (ws.notifyYellow && ws.yellowCount > 0) wdBadge = `<span class="wd-mini-badge yellow" title="Antigravity 黄灯窗口数">黄 ${ws.yellowCount}</span>`;
     }
+
+    if (isRich) {
+      const modelSpec = a.models?.currentSpec || a.models?.currentModel || '默认模型';
+      const roleChip = a.budget?.role_hint || '通用协作者';
+      const qSrc = a.quota?.source === 'official' ? 'official' : 'plan';
+      const srcTag = qSrc === 'official' ? '官' : '估';
+      const todayTok = a.usage?.today?.total || 0;
+      const weekTok = a.usage?.week?.total || 0;
+      const todayUSD = a.costEstimate?.todayUSD || 0;
+      let leftTel = `<span>今日 ${fmtTok(todayTok)} · ${fmtUSD(todayUSD)}</span>`;
+      if (a.activeRunCount > 0) {
+        leftTel = `<span class="live-txt">⚡ 执行中 ${a.activeRunCount} 任务</span>`;
+      } else if (a.budget?.cooldown_active) {
+        leftTel = `<span class="cd-txt">冷却 · ${esc(fmtCountdown(a.budget.cooldown_until))}</span>`;
+      }
+      const rightTel = a.pace?.shortLabel
+        ? `<span>${esc(a.pace.shortLabel)}</span>`
+        : `<span>7天 ${fmtTok(weekTok)}</span>`;
+
+      return `<div class="agent-row active-rich ${selected ? 'selected' : ''}" onclick="window.AgentHubApp.selectAgent('${esc(a.id)}')">
+        <div class="agent-row-top">
+          ${renderAgentIcon(a.id, 26)}
+          <div class="agent-row-info">
+            <div class="agent-row-name">${esc(a.name)}${a.running ? ' <span class="gui-dot" title="桌面端运行中"></span>' : ''}${hasCustomPrompt ? '<span class="agent-md-badge" title="已配置专属 Markdown 角色指导">MD</span>' : ''}</div>
+          </div>
+          ${quickBtn}
+          <span class="state-dot ${dotCls}"></span>
+        </div>
+        <div class="agent-row-meta">
+          <span class="agent-model-pill" title="${esc(modelSpec)}">${esc(modelSpec)}</span>
+          <span class="agent-role-chip" title="${esc(roleChip)}">${esc(roleChip)}</span>
+        </div>
+        <div class="mini-quota" style="padding-left:34px">
+          <div class="mini-bar-bg"><div class="mini-bar-fg" style="width:${barWidth}%;background:${remBarColor(rem)}"></div></div>
+          <span class="mini-src-tag ${qSrc}" title="${qSrc === 'official' ? '官方实时窗口' : '套餐估算'}">${srcTag}</span>
+          <span class="mini-pct" style="min-width:30px">${esc(pctTxt)}</span>
+        </div>
+        <div class="agent-telemetry-row">${leftTel}${rightTel}</div>
+      </div>`;
+    }
+
     return `<div class="agent-row ${selected ? 'selected' : ''} ${tier === 'uninstalled' ? 'uninstalled' : ''}" onclick="window.AgentHubApp.selectAgent('${esc(a.id)}')">
       <div class="agent-row-top">
         ${renderAgentIcon(a.id, 25)}
         <div class="agent-row-info">
-          <div class="agent-row-name">${esc(a.name)}${a.running ? ' <span class="gui-dot" title="桌面端运行中"></span>' : ''}${wdBadge}</div>
+          <div class="agent-row-name">${esc(a.name)}${a.running ? ' <span class="gui-dot" title="桌面端运行中"></span>' : ''}${hasCustomPrompt ? '<span class="agent-md-badge" title="已配置专属 Markdown 角色指导">MD</span>' : ''}${wdBadge}</div>
           <div class="agent-row-role">${esc(roleTxt)}</div>
         </div>
         ${quickBtn}
@@ -192,25 +271,44 @@ window.AgentHubUI = (function () {
 
   function renderHeaderMeta(state) {
     const run = state.currentRun;
+    const ov = state.overview || {};
     const titleEl = document.getElementById('swarm-title');
-    if (titleEl) {
-      titleEl.textContent = run ? (run.title || run.id) : 'Agent Hub 舰队工作台';
-    }
     const pillsEl = document.getElementById('swarm-head-pills');
-    if (pillsEl) {
-      const parts = [];
+    const parts = [];
+
+    if (state.activeTab === 'overview') {
+      if (titleEl) titleEl.textContent = '舰队总控概览';
+      if (ov.readyExternalCount != null) parts.push(`<span class="pill ready">就绪 ${ov.readyExternalCount} 个 CLI</span>`);
+      if ((ov.activeRunsCount || 0) > 0) parts.push(`<span class="pill running">执行中 ${ov.activeRunsCount}</span>`);
+    } else if (state.activeTab === 'board') {
+      if (titleEl) titleEl.textContent = '任务消息板';
       if (run) {
         const prof = run.execution_profile || 'standard';
         if (prof !== 'standard') parts.push(`<span class="pill profile">${esc(PROFILE_LABEL[prof] || prof)}</span>`);
         parts.push(`<span class="pill ${esc(run.status)}">${esc(STATUS_MAP[run.status] || run.status)}</span>`);
       }
-      if (state.overview && state.overview.estimatedTodayUSD != null) {
-        parts.push(`<span class="cost-pill" title="基于公开模型单价估算，非厂商官方账单">今日 ${fmtUSD(state.overview.estimatedTodayUSD)} (est)</span>`);
+    } else if (state.activeTab === 'members') {
+      const a = getAgent(state, state.selectedAgentId);
+      if (titleEl) titleEl.textContent = a ? `成员配置 · ${a.name}` : '舰队成员';
+      if (a) {
+        const tier = agentTier(a);
+        const st = a.activeRunCount > 0 ? 'running' : (a.budget?.cooldown_active ? 'cooldown' : (tier === 'uninstalled' ? 'uninstalled' : (tier === 'dormant' ? 'dormant' : (a.health?.status || 'ready'))));
+        parts.push(`<span class="pill ${esc(st)}">${esc(a.activeRunCount > 0 ? `Working · ${a.activeRunCount}` : (STATUS_MAP[st] || st))}</span>`);
+        parts.push(`<span class="pill dormant">${esc(TIER_LABEL[tier] || tier)}</span>`);
       }
-      pillsEl.innerHTML = parts.join('');
+    } else if (state.activeTab === 'topology') {
+      if (titleEl) titleEl.textContent = '舰队拓扑关系图';
+      if (ov.readyExternalCount != null) parts.push(`<span class="pill ready">就绪 ${ov.readyExternalCount}</span>`);
+      if ((ov.activeRunsCount || 0) > 0) parts.push(`<span class="pill running">活跃任务 ${ov.activeRunsCount}</span>`);
     }
+
+    if (ov.estimatedTodayUSD != null) {
+      parts.push(`<span class="cost-pill" title="基于公开模型单价估算，非厂商官方账单">今日 ${fmtUSD(ov.estimatedTodayUSD)} (est)</span>`);
+    }
+    if (pillsEl) pillsEl.innerHTML = parts.join('');
+
     const stepCount = (run && Array.isArray(run.steps)) ? run.steps.length : 0;
-    const memberCount = (state.overview?.agents || []).filter(a => agentTier(a) !== 'uninstalled').length;
+    const memberCount = (ov.agents || []).filter(a => agentTier(a) !== 'uninstalled').length;
     document.getElementById('tab-count-board').textContent = stepCount ? String(stepCount) : '';
     document.getElementById('tab-count-members').textContent = memberCount ? String(memberCount) : '';
   }
@@ -240,12 +338,19 @@ window.AgentHubUI = (function () {
       ? allSessions
       : allSessions.filter(s => s.project_slug === projFilter);
 
-    const important = filtered.filter(s => s.alert_level !== 'green' || s.is_busy || s.handoff_ready);
-    const idleGreen = filtered.filter(s => s.alert_level === 'green' && !s.is_busy && !s.handoff_ready);
-    const visible = showIdle ? important.concat(idleGreen) : important;
+    const sorted = filtered.slice().sort((a, b) => {
+      const busyDiff = (b.is_busy ? 1 : 0) - (a.is_busy ? 1 : 0);
+      if (busyDiff !== 0) return busyDiff;
+      return String(b.last_modified_at || '').localeCompare(String(a.last_modified_at || ''));
+    });
 
-    const redTok = Number(cfg.red_tokens || 350000);
-    const yellowTok = Number(cfg.yellow_tokens || 220000);
+    const TOP_N = 5;
+    const extraCount = Math.max(0, sorted.length - TOP_N);
+    const visible = showIdle ? sorted : sorted.slice(0, TOP_N);
+
+    const redTok = Number(cfg.red_tokens || 650000);
+    const yellowTok = Number(cfg.yellow_tokens || 450000);
+    const archiveDays = Number(cfg.archive_after_days || 3);
 
     function renderSessionCard(s) {
       const cid = s.conversation_id;
@@ -323,11 +428,11 @@ window.AgentHubUI = (function () {
 
     const cardsHtml = visible.length
       ? visible.map(renderSessionCard).join('')
-      : `<div class="wd-empty">${filtered.length ? '当前筛选下没有预警或活跃窗口' : '暂未检测到 72h 内的 Antigravity 顶层会话'}</div>`;
+      : `<div class="wd-empty">${filtered.length ? '当前筛选下没有活跃窗口' : `暂未检测到近 ${archiveDays} 天内的 Antigravity 顶层会话`}</div>`;
 
-    const idleToggle = idleGreen.length
-      ? `<button class="link-btn" onclick="window.AgentHubApp.toggleWatchdogIdle()">${showIdle ? '收起绿灯空闲窗口' : `展开 ${idleGreen.length} 个绿灯空闲窗口`}</button>`
-      : '';
+    const foldToggle = extraCount > 0
+      ? `<button class="link-btn" onclick="window.AgentHubApp.toggleWatchdogIdle()">${showIdle ? '收起其余窗口（仅看最近 5 个）' : `展开其余 ${extraCount} 个较早窗口`}</button>`
+      : '<span></span>';
 
     const statusBadge = sum.redCount > 0
       ? `<span class="pill cooldown">红灯 ${sum.redCount}</span>`
@@ -349,115 +454,96 @@ window.AgentHubUI = (function () {
       <div class="wd-tip">💡 傻瓜续接：打开同项目新窗口后直接输入 <code>/handoff</code> 或「接着上次做」即可零复制续接；在旧窗口说「帮我交接开新窗」可自动建窗。</div>
       <div class="wd-filters">${filterPills}</div>
       <div class="wd-list">${cardsHtml}</div>
-      ${idleToggle ? `<div class="wd-foot">${idleToggle}<span class="muted" style="font-size:11px">阈值：黄灯 ≥${Math.round(yellowTok / 1000)}K · 红灯 ≥${Math.round(redTok / 1000)}K</span></div>` : ''}
+      <div class="wd-foot">${foldToggle}<span class="muted" style="font-size:11px">阈值：黄灯 ≥${Math.round(yellowTok / 1000)}K · 红灯 ≥${Math.round(redTok / 1000)}K · ${archiveDays}天无对话自动归档</span></div>
+    </section>`;
+  }
+
+  function renderRecentRunsSection(state) {
+    const runs = Array.isArray(state.runs) ? state.runs : [];
+    const showAll = Boolean(state.overviewShowAllRuns);
+    const TOP_N = 5;
+    const visible = showAll ? runs : runs.slice(0, TOP_N);
+    const extra = Math.max(0, runs.length - TOP_N);
+
+    if (!runs.length) {
+      return `<section class="recent-runs-section">
+        <div class="wd-head">
+          <div class="wd-head-left">
+            <span class="card-kicker" style="margin:0">DISPATCH RUNS</span>
+            <span class="wd-head-title">最近调度任务</span>
+          </div>
+          <button class="btn btn-primary btn-xs" onclick="window.AgentHubApp.openLauncher('', 'standard')">+ 新建任务</button>
+        </div>
+        <div class="wd-empty">暂无历史调度任务 — 可点击「+ 新建任务」启动单任务、独立复核、长程或 Loop 任务。</div>
+        <div style="display:flex;gap:8px;flex-wrap:wrap">
+          <button class="btn btn-accent btn-xs" onclick="window.AgentHubApp.openLauncher('', 'long')">+ 启动长任务</button>
+          <button class="btn btn-xs" onclick="window.AgentHubApp.openLauncher('', 'loop')">+ 启动持续循环 (Loop)</button>
+        </div>
+      </section>`;
+    }
+
+    const cards = visible.map(r => {
+      const isCur = r.id === state.selectedRunId;
+      const dotCls = (r.status === 'running' || r.status === 'queued') ? 'working'
+        : (r.status === 'succeeded' ? 'ready' : (r.status === 'failed' ? 'cooldown' : (r.status === 'paused' ? 'warn' : 'dormant')));
+      const prof = r.execution_profile && r.execution_profile !== 'standard'
+        ? `<span class="lane-tag">${esc(PROFILE_LABEL[r.execution_profile] || r.execution_profile)}</span>` : '';
+      const modeTag = `<span class="lane-tag">${esc(r.kind || 'run')}/${esc(r.mode || 'readonly')}</span>`;
+      const agentsIcons = (r.agents || []).slice(0, 5).map(aid => renderAgentIcon(aid, 18)).join('');
+      const stepInfo = r.rounds_planned ? `计划 ${r.rounds_planned} 轮` : '';
+      return `<div class="run-entry-card ${isCur ? 'current' : ''}" onclick="window.AgentHubApp.openRunInBoard('${esc(r.id)}')">
+        <div class="run-entry-left">
+          <span class="state-dot ${dotCls}"></span>
+          <div class="run-entry-info">
+            <div class="run-entry-title">${esc(r.title || r.id)}</div>
+            <div class="run-entry-meta">
+              <span class="pill ${esc(r.status)}" style="font-size:10px;padding:1px 7px">${esc(STATUS_MAP[r.status] || r.status)}</span>
+              ${modeTag}${prof}${stepInfo ? `<span>${esc(stepInfo)}</span>` : ''}
+            </div>
+          </div>
+        </div>
+        <div class="run-entry-right">
+          <div class="run-agent-stack">${agentsIcons}</div>
+          <span class="run-entry-cta">查看消息板 →</span>
+        </div>
+      </div>`;
+    }).join('');
+
+    const toggleHtml = extra > 0
+      ? `<div class="wd-foot"><button class="link-btn" onclick="window.AgentHubApp.toggleOverviewAllRuns()">${showAll ? '收起较早任务（仅看最近 5 条）' : `展开其余 ${extra} 条较早任务`}</button><span></span></div>`
+      : '';
+
+    return `<section class="recent-runs-section">
+      <div class="wd-head">
+        <div class="wd-head-left">
+          <span class="card-kicker" style="margin:0">DISPATCH RUNS</span>
+          <span class="wd-head-title">最近调度任务</span>
+          <span class="muted" style="font-size:11.5px">${runs.length} 条记录 · 点击进入消息板</span>
+        </div>
+        <button class="btn btn-primary btn-xs" onclick="window.AgentHubApp.openLauncher('', 'standard')">+ 新建任务</button>
+      </div>
+      <div class="recent-runs-list">${cards}</div>
+      ${toggleHtml}
     </section>`;
   }
 
   function renderOverviewTab(state) {
     const container = document.getElementById('tab-overview');
     if (!container) return;
-    const run = state.currentRun;
     const agents = state.overview?.agents || [];
     const watchdogHtml = renderWatchdogSection(state);
-
-    if (!run) {
-      container.innerHTML = `
-        <div class="tab-panel">
-          ${watchdogHtml}
-          <div class="goal-card">
-            <div class="card-kicker">GOAL</div>
-            <div class="goal-title">准备就绪，随时派发单任务或长程 Loop</div>
-            <div class="goal-sub">点击右上角「+ 新建任务 (⌘K)」或左侧栏任意 Agent 的 ⚡ 图标，即可指定单个 Agent 跑数小时长任务或持续循环任务。</div>
-            <div style="margin-top:8px">
-              <button class="btn btn-accent" onclick="window.AgentHubApp.openLauncher('', 'long')">+ 启动长任务</button>
-              <button class="btn" onclick="window.AgentHubApp.openLauncher('', 'loop')">+ 启动持续循环 (Loop)</button>
-            </div>
-          </div>
-          <div class="section-head"><span>团队</span></div>
-          <div class="team-grid">${renderTeamCardsHtml(agents, {})}</div>
-        </div>
-      `;
-      return;
-    }
-
-    const steps = Array.isArray(run.steps) ? run.steps : [];
-    const doneCount = steps.filter(s => s.status === 'succeeded').length;
-    const totalPlanned = Math.max(steps.length, Number(run.rounds_planned || 1));
-    const pct = totalPlanned > 0 ? Math.min(100, Math.round((doneCount / totalPlanned) * 100)) : 0;
-    const isRunning = run.status === 'running' || run.status === 'queued';
-    const isPaused = run.status === 'paused';
-    const isLongOrLoop = run.execution_profile === 'long' || run.execution_profile === 'loop';
-
-    const ctrlBtns = [];
-    if (isRunning && isLongOrLoop) {
-      ctrlBtns.push(`<button class="btn btn-warn btn-xs" onclick="window.AgentHubApp.pauseRun('${esc(run.id)}')">暂停</button>`);
-    }
-    if (isPaused) {
-      ctrlBtns.push(`<button class="btn btn-ok btn-xs" onclick="window.AgentHubApp.resumeRun('${esc(run.id)}')">恢复继续</button>`);
-    }
-    if (isRunning || isPaused) {
-      ctrlBtns.push(`<button class="btn btn-danger btn-xs" onclick="window.AgentHubApp.cancelActiveRun()">终止</button>`);
-    }
-    ctrlBtns.push(`<button class="btn btn-xs" onclick="window.AgentHubApp.switchTab('board')">进入消息板</button>`);
-
-    const pauseBanner = run.pause_reason
-      ? `<div class="pause-banner">${esc(run.pause_reason)}</div>`
-      : '';
-
-    const threadsHtml = steps.length
-      ? steps.map(s => {
-          const a = getAgent(state, s.agent_id);
-          const dotCls = (s.status === 'running' || s.status === 'queued') ? 'working' : (s.status === 'succeeded' ? 'ready' : (s.status === 'failed' ? 'cooldown' : 'dormant'));
-          const sub = s.output_text ? oneLine(s.output_text, 92) : (s.error_text ? oneLine(s.error_text, 92) : '等待输出…');
-          const dur = s.duration_ms ? ` · ${fmtDuration(s.duration_ms)}` : '';
-          return `<div class="thread-card" onclick="window.AgentHubApp.jumpToStep('${esc(s.id)}')">
-            <div class="thread-top">
-              <div class="thread-left">
-                <span class="state-dot ${dotCls}"></span>
-                <span class="thread-title">${esc(s.round_label || `Round ${s.round_num}`)} — ${esc(a?.name || s.agent_id)}</span>
-              </div>
-              <span class="thread-status">${esc(STATUS_MAP[s.status] || s.status)}${esc(dur)}</span>
-            </div>
-            <div class="thread-desc">${esc(sub)}</div>
-          </div>`;
-        }).join('')
-      : '<div class="empty">任务正在初始化，等待首个步骤启动…</div>';
-
+    const runsHtml = renderRecentRunsSection(state);
     const latestByAgent = {};
-    steps.forEach(s => { latestByAgent[s.agent_id] = s; });
+    const curRun = state.currentRun;
+    if (curRun && Array.isArray(curRun.steps)) {
+      curRun.steps.forEach(s => { latestByAgent[s.agent_id] = s; });
+    }
 
     container.innerHTML = `
       <div class="tab-panel">
         ${watchdogHtml}
-        <div class="goal-card">
-          <div class="goal-top">
-            <div style="min-width:0;flex:1">
-              <div class="card-kicker">GOAL · ${esc(run.kind)}/${esc(run.mode)} · ${esc(PROFILE_LABEL[run.execution_profile || 'standard'])}</div>
-              <div class="goal-title">${esc(run.title || run.id)}</div>
-            </div>
-            <div class="goal-controls">${ctrlBtns.join('')}</div>
-          </div>
-          <div class="goal-sub">${esc(run.prompt || '')}</div>
-          ${pauseBanner}
-        </div>
-
-        <div class="progress-banner">
-          <div class="progress-top">
-            <div class="progress-label">
-              <span class="progress-icon ${isRunning ? 'run' : (isPaused ? 'pause' : 'done')}">
-                ${isRunning ? '<span class="spinner"></span>' : (isPaused ? '⏸' : '✓')}
-              </span>
-              <span>${doneCount} / ${totalPlanned} 项步骤已完成${isLongOrLoop && run.execution_profile === 'loop' ? `（Loop 第 ${Math.max(1, steps.length)} / ${totalPlanned} 轮）` : ''}</span>
-            </div>
-            <span class="muted" style="font-size:12px;font-variant-numeric:tabular-nums">${pct}%</span>
-          </div>
-          <div class="prog-track"><div class="prog-fill" style="width:${pct}%"></div></div>
-        </div>
-
-        <div class="section-head"><span>Threads</span><span class="muted" style="font-size:12px;font-weight:500">${steps.length} 条记录</span></div>
-        <div class="threads-list">${threadsHtml}</div>
-
-        <div class="section-head"><span>团队</span></div>
+        ${runsHtml}
+        <div class="section-head"><span>团队速览</span><span class="muted" style="font-size:11.5px;font-weight:500">点击卡片配置模型、额度与专属角色</span></div>
         <div class="team-grid">${renderTeamCardsHtml(agents.filter(a => agentTier(a) !== 'uninstalled'), latestByAgent)}</div>
       </div>
     `;
@@ -479,7 +565,65 @@ window.AgentHubUI = (function () {
     }).join('');
   }
 
+  function renderBoardContext(state) {
+    const run = state.currentRun;
+    const pillsEl = document.getElementById('board-ctx-pills');
+    const actsEl = document.getElementById('board-ctx-actions');
+    const detailEl = document.getElementById('board-ctx-detail');
+    if (!pillsEl || !actsEl || !detailEl) return;
+
+    if (!run) {
+      pillsEl.innerHTML = '';
+      actsEl.innerHTML = `<button class="btn btn-primary btn-xs" onclick="window.AgentHubApp.openLauncher('', 'standard')">+ 新建任务</button>`;
+      detailEl.innerHTML = '';
+      return;
+    }
+
+    const steps = Array.isArray(run.steps) ? run.steps : [];
+    const doneCount = steps.filter(s => s.status === 'succeeded').length;
+    const totalPlanned = Math.max(steps.length, Number(run.rounds_planned || 1));
+    const pct = totalPlanned > 0 ? Math.min(100, Math.round((doneCount / totalPlanned) * 100)) : 0;
+    const isRunning = run.status === 'running' || run.status === 'queued';
+    const isPaused = run.status === 'paused';
+    const isLongOrLoop = run.execution_profile === 'long' || run.execution_profile === 'loop';
+    const promptOpen = Boolean(state.boardPromptOpen);
+
+    pillsEl.innerHTML = [
+      `<span class="lane-tag">${esc(run.kind || 'run')}/${esc(run.mode || 'readonly')}</span>`,
+      run.execution_profile && run.execution_profile !== 'standard' ? `<span class="pill profile">${esc(PROFILE_LABEL[run.execution_profile] || run.execution_profile)}</span>` : '',
+      `<span class="pill ${esc(run.status)}">${esc(STATUS_MAP[run.status] || run.status)}</span>`
+    ].filter(Boolean).join('');
+
+    const ctrlBtns = [];
+    if (isRunning && isLongOrLoop) ctrlBtns.push(`<button class="btn btn-warn btn-xs" onclick="window.AgentHubApp.pauseRun('${esc(run.id)}')">暂停</button>`);
+    if (isPaused) ctrlBtns.push(`<button class="btn btn-ok btn-xs" onclick="window.AgentHubApp.resumeRun('${esc(run.id)}')">恢复继续</button>`);
+    if (isRunning || isPaused) ctrlBtns.push(`<button class="btn btn-danger btn-xs" onclick="window.AgentHubApp.cancelActiveRun()">终止</button>`);
+    if (run.prompt) ctrlBtns.push(`<button class="btn btn-xs" onclick="window.AgentHubApp.toggleBoardPrompt()">${promptOpen ? '收起指令' : '查看原始指令'}</button>`);
+    ctrlBtns.push(`<button class="btn btn-xs" onclick="window.AgentHubApp.switchTab('overview')">← 返回概览</button>`);
+    actsEl.innerHTML = ctrlBtns.join('');
+
+    const agentsIcons = (run.agents || []).map(aid => {
+      const a = getAgent(state, aid);
+      return `<span class="lane-tag" style="display:inline-flex;align-items:center;gap:4px">${renderAgentIcon(aid, 14)}${esc(a?.name || aid)}</span>`;
+    }).join('');
+    const pauseBanner = run.pause_reason ? `<div class="pause-banner">${esc(run.pause_reason)}</div>` : '';
+    const promptBox = (promptOpen && run.prompt) ? `<div class="board-ctx-prompt">${esc(run.prompt)}</div>` : '';
+
+    detailEl.innerHTML = `
+      <div class="board-ctx-summary">
+        <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">${agentsIcons}</div>
+        <div style="display:flex;align-items:center;gap:8px;min-width:160px;flex:0 1 240px">
+          <div class="prog-track" style="flex:1"><div class="prog-fill" style="width:${pct}%"></div></div>
+          <span style="font-variant-numeric:tabular-nums;white-space:nowrap">${doneCount}/${totalPlanned} (${pct}%)</span>
+        </div>
+      </div>
+      ${pauseBanner}
+      ${promptBox}
+    `;
+  }
+
   function renderBoardTab(state) {
+    renderBoardContext(state);
     const run = state.currentRun;
     const box = document.getElementById('board-inner');
     const fInput = document.getElementById('followup-input');
@@ -594,7 +738,8 @@ window.AgentHubUI = (function () {
 
   function renderMembersTab(state) {
     const focused = document.activeElement;
-    if (focused && focused.closest('#tab-members') && focused.tagName === 'SELECT') return;
+    if (state.memberPersonaDirty) return;
+    if (focused && focused.closest('#tab-members') && ['SELECT', 'INPUT', 'TEXTAREA'].includes(focused.tagName)) return;
     const container = document.getElementById('tab-members');
     if (!container) return;
 
@@ -657,6 +802,42 @@ window.AgentHubUI = (function () {
     const paceHtml = pace.etaText ? `<span class="pace-badge ${esc(pace.status || 'calm')}">${esc(pace.etaText)}</span>` : '';
     const todayTok = a.usage?.today?.total || 0, weekTok = a.usage?.week?.total || 0, monthCredits = a.usage?.month?.credits;
 
+    const curRole = String(b.role_hint || '').trim();
+    const curSysPrompt = String(b.system_prompt || '');
+    const showPreview = Boolean(state.memberPersonaPreview);
+    const chipsHtml = ROLE_PRESETS.map(p => {
+      const act = curRole === p.label ? 'active' : '';
+      return `<button type="button" class="role-chip ${act}" data-role-label="${esc(p.label)}" onclick="window.AgentHubApp.pickRolePreset(this.dataset.roleLabel)">${esc(p.label)}</button>`;
+    }).join('');
+
+    const personaHtml = !isCore ? `<div class="persona-card">
+      <div class="persona-head">
+        <div class="persona-title-wrap">
+          <span class="persona-title">角色定位与专属指导 (Markdown)</span>
+          <span class="pill ${curSysPrompt.trim() ? 'ready' : 'dormant'}" id="persona-status-pill">${curSysPrompt.trim() ? '已配置专属指导' : '未配置'}</span>
+        </div>
+        <div style="display:flex;gap:6px;align-items:center">
+          <button type="button" class="btn btn-xs" onclick="window.AgentHubApp.toggleMemberPersonaPreview()">${showPreview ? '继续编辑' : '预览 Markdown'}</button>
+        </div>
+      </div>
+      <div class="role-chip-row">${chipsHtml}</div>
+      <div class="persona-role-row">
+        <input type="text" class="ctl" id="member-role-input" value="${esc(curRole)}" placeholder="自定义角色名称（如：投研交叉复核官 / 架构审查）" oninput="window.AgentHubApp.markMemberPersonaDirty()" />
+        <button type="button" class="btn btn-xs" onclick="window.AgentHubApp.applySelectedRoleTemplate()">套用该角色模板</button>
+      </div>
+      ${showPreview
+        ? `<div class="persona-preview md-prose" id="member-sysprompt-preview">${curSysPrompt.trim() ? MD.render(curSysPrompt) : '<span class="muted">暂无专属 Markdown 指导内容，切回「继续编辑」填写或点「套用该角色模板」。</span>'}</div>`
+        : `<textarea class="persona-editor" id="member-sysprompt-input" maxlength="8000" placeholder="类似自带的 AGENTS.md / Markdown 指导：每次 Agent Hub 调度 ${esc(a.name)} 执行任务（委派/复核/圆桌/长程/Loop）时都会自动附带到指令前面。&#10;&#10;示例：&#10;## 审查要求&#10;- 优先检查安全边界与回归风险&#10;- 按 P0/P1/P2 分级列出精确行号" oninput="window.AgentHubApp.onMemberPersonaInput()">${esc(curSysPrompt)}</textarea>`
+      }
+      <div class="persona-foot">
+        <span class="persona-meta"><span id="persona-char-count">${curSysPrompt.length}</span> / 8000 字符 · 调度该成员时自动注入（不影响后台看门狗压缩器）</span>
+        <div style="display:flex;gap:6px">
+          <button type="button" class="btn btn-xs" onclick="window.AgentHubApp.clearMemberPersona()">清空指导</button>
+          <button type="button" class="btn btn-primary btn-xs" onclick="window.AgentHubApp.saveMemberPersona('${esc(a.id)}')">保存角色与指导</button>
+        </div>
+      </div>
+    </div>` : '';
+
     container.innerHTML = `<div class="tab-panel">
       <div class="member-detail-card">
         <div class="insp-head">
@@ -664,7 +845,7 @@ window.AgentHubUI = (function () {
             ${renderAgentIcon(a.id, 44)}
             <div>
               <div class="insp-name">${esc(a.name)} <span class="pill ${esc(status)}">${esc(pillTxt)}</span> <span class="pill dormant">${esc(TIER_LABEL[tier] || tier)}</span> ${adapterTag}</div>
-              <div class="insp-sub">${cliText}${a.running ? ' · <span class="gui-dot"></span> 桌面端运行中' : ''}${b.role_hint ? ` · ${esc(b.role_hint)}` : ''}</div>
+              <div class="insp-sub">${cliText}${a.running ? ' · <span class="gui-dot"></span> 桌面端运行中' : ''}${curRole ? ` · ${esc(curRole)}` : ''}</div>
             </div>
           </div>
           <div class="goal-controls">${btns.join('')}</div>
@@ -687,6 +868,7 @@ window.AgentHubUI = (function () {
             <span title="${esc(cost.disclaimer || '基于公开模型单价估算，非厂商官方账单')}">估算成本：今日 ${fmtUSD(cost.todayUSD)} · 7天 ${fmtUSD(cost.weekUSD)} (est)</span>
           </div>
         </div>
+        ${personaHtml}
       </div>
     </div>`;
   }
@@ -703,6 +885,7 @@ window.AgentHubUI = (function () {
   }
 
   return {
+    ROLE_PRESETS,
     esc,
     fmtDuration,
     getAgent,

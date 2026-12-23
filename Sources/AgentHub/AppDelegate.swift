@@ -224,7 +224,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             button.title = " ⚡\(model.activeRunsCount)"
         } else if model.watchdogRedCount > 0 {
             button.title = " 🔴\(model.watchdogRedCount)"
-        } else if model.watchdogYellowCount > 0 {
+        } else if model.watchdogNotifyYellow && model.watchdogYellowCount > 0 {
             button.title = " 🟡\(model.watchdogYellowCount)"
         } else if model.cooldownCount > 0 {
             button.title = " ⚠\(model.readyExternalCount)"
@@ -239,7 +239,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             parts.append("CLI 就绪 \(model.readyExternalCount)")
             if model.activeRunsCount > 0 { parts.append("运行中 \(model.activeRunsCount)") }
             if model.watchdogRedCount > 0 { parts.append("上下文红灯 \(model.watchdogRedCount)") }
-            else if model.watchdogYellowCount > 0 { parts.append("上下文黄灯 \(model.watchdogYellowCount)") }
+            else if model.watchdogNotifyYellow && model.watchdogYellowCount > 0 { parts.append("上下文黄灯 \(model.watchdogYellowCount)") }
             if model.cooldownCount > 0 { parts.append("冷却 \(model.cooldownCount)") }
             if let q = model.lowestQuotaPercent {
                 parts.append(String(format: "最低剩余额度 %.0f%%", q))

@@ -408,7 +408,7 @@ struct CommandCoreBanner: View {
                 )
             }
 
-            if let alert = model.watchdogTopAlert, alert.alert_level == "red" || alert.alert_level == "yellow" {
+            if let alert = model.watchdogTopAlert, alert.alert_level == "red" || (alert.alert_level == "yellow" && model.watchdogNotifyYellow) {
                 let isRed = alert.alert_level == "red"
                 let tint: Color = isRed ? .red : .orange
                 let tokK = Int((alert.context_tokens ?? 0) / 1000)

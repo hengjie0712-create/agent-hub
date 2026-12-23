@@ -1577,3 +1577,25 @@ def run_agent(
                     os.unlink(tmp_path)
                 except Exception:
                     pass
+
+
+def apply_agent_persona(
+    prompt: str,
+    agent_id: str,
+    budgets: Dict[str, Dict[str, Any]],
+    role_label: str = "",
+) -> str:
+    """Prepends per-member Markdown guidance/system prompt when configured in budgets."""
+    b = (budgets or {}).get(agent_id) or {}
+    sp = str(b.get("system_prompt") or "").strip()
+    if not sp:
+        return prompt
+    role_txt = str(role_label or b.get("role_hint") or "").strip()
+    role_line = f"角色定位：{role_txt}\n\n" if role_txt else ""
+    return (
+        "【Agent Hub 成员角色与专属指导（请严格遵循）】\n"
+        f"{role_line}"
+        f"{sp}\n\n"
+        "---\n\n"
+        f"{prompt}"
+    )

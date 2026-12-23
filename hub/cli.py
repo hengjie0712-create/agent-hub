@@ -179,6 +179,7 @@ def main(argv: Optional[List[str]] = None) -> int:
     p_wd_cfg.add_argument("--notify-yellow", type=int, choices=[0, 1], default=None)
     p_wd_cfg.add_argument("--notify-red", type=int, choices=[0, 1], default=None)
     p_wd_cfg.add_argument("--auto-compress", type=int, choices=[0, 1], default=None)
+    p_wd_cfg.add_argument("--archive-days", type=int, default=None)
     p_wd_cfg.add_argument("--json", action="store_true")
 
     args = parser.parse_args(argv)
@@ -522,7 +523,7 @@ def main(argv: Optional[List[str]] = None) -> int:
             print(
                 f"Antigravity Context Watchdog | 压缩引擎: {cfg['compressor_agent']}"
                 + (f"/{cfg['compressor_model']}" if cfg.get("compressor_model") else "")
-                + f" | 黄灯≥{cfg['yellow_tokens']//1000}K 红灯≥{cfg['red_tokens']//1000}K"
+                + f" | 黄灯≥{cfg['yellow_tokens']//1000}K 红灯≥{cfg['red_tokens']//1000}K | 归档≥{cfg.get('archive_after_days', 3)}天"
             )
             sessions = data["sessions"]
             if not sessions:
@@ -579,6 +580,8 @@ def main(argv: Optional[List[str]] = None) -> int:
                 upd["notify_red"] = bool(args.notify_red)
             if args.auto_compress is not None:
                 upd["auto_compress"] = bool(args.auto_compress)
+            if args.archive_days is not None:
+                upd["archive_after_days"] = args.archive_days
             cfg = update_watchdog_config(**upd)
             _print_json(cfg)
             return 0

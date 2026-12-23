@@ -181,6 +181,7 @@ def init_db(path: Optional[Path] = None) -> Path:
                 cooldown_reason TEXT,
                 default_model TEXT NOT NULL DEFAULT '',
                 role_hint TEXT NOT NULL DEFAULT '',
+                system_prompt TEXT NOT NULL DEFAULT '',
                 enabled INTEGER NOT NULL DEFAULT 1,
                 dormant INTEGER NOT NULL DEFAULT 0,
                 quota_preset TEXT NOT NULL DEFAULT '',
@@ -264,8 +265,8 @@ def init_db(path: Optional[Path] = None) -> Path:
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 enabled INTEGER NOT NULL DEFAULT 1,
                 poll_interval_sec INTEGER NOT NULL DEFAULT 3,
-                yellow_tokens INTEGER NOT NULL DEFAULT 220000,
-                red_tokens INTEGER NOT NULL DEFAULT 350000,
+                yellow_tokens INTEGER NOT NULL DEFAULT 450000,
+                red_tokens INTEGER NOT NULL DEFAULT 650000,
                 yellow_avg_latency_sec INTEGER NOT NULL DEFAULT 45,
                 red_step_latency_sec INTEGER NOT NULL DEFAULT 90,
                 yellow_inflight_sec INTEGER NOT NULL DEFAULT 60,
@@ -274,9 +275,10 @@ def init_db(path: Optional[Path] = None) -> Path:
                 compressor_agent TEXT NOT NULL DEFAULT 'zcode',
                 compressor_model TEXT NOT NULL DEFAULT '',
                 notify_enabled INTEGER NOT NULL DEFAULT 1,
-                notify_yellow INTEGER NOT NULL DEFAULT 1,
+                notify_yellow INTEGER NOT NULL DEFAULT 0,
                 notify_red INTEGER NOT NULL DEFAULT 1,
                 notify_cooldown_min INTEGER NOT NULL DEFAULT 20,
+                archive_after_days INTEGER NOT NULL DEFAULT 3,
                 updated_at TEXT NOT NULL
             );
 
@@ -319,6 +321,8 @@ def init_db(path: Optional[Path] = None) -> Path:
                 handoff_version INTEGER NOT NULL DEFAULT 0,
                 redacted_count INTEGER NOT NULL DEFAULT 0,
                 compress_error TEXT NOT NULL DEFAULT '',
+                archived INTEGER NOT NULL DEFAULT 0,
+                archived_at TEXT,
                 updated_at TEXT NOT NULL
             );
 
@@ -336,12 +340,33 @@ def init_db(path: Optional[Path] = None) -> Path:
         _ensure_column(conn, "run_steps", "last_activity_at", "TEXT")
         dormant_added = _ensure_column(conn, "budgets", "dormant", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "budgets", "quota_preset", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "budgets", "system_prompt", "TEXT NOT NULL DEFAULT ''")
+        archive_col_added = _ensure_column(conn, "watchdog_config", "archive_after_days", "INTEGER NOT NULL DEFAULT 3")
+        _ensure_column(conn, "watchdog_sessions", "archived", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "watchdog_sessions", "archived_at", "TEXT")
 
         now = utc_now()
         conn.execute(
             "INSERT OR IGNORE INTO watchdog_config (id, updated_at) VALUES (1, ?)",
             (now,),
         )
+        # One-time upgrade for databases created with old v0.8.0 factory defaults
+        if archive_col_added:
+            conn.execute(
+                """
+                UPDATE watchdog_config
+                SET yellow_tokens = 450000,
+                    red_tokens = 650000,
+                    notify_yellow = 0,
+                    archive_after_days = 3,
+                    updated_at = ?
+                WHERE id = 1
+                  AND yellow_tokens = 220000
+                  AND red_tokens = 350000
+                  AND notify_yellow = 1
+                """,
+                (now,),
+            )
         if dormant_added:
             conn.execute(
                 "UPDATE budgets SET dormant = 1, updated_at = ? WHERE agent_id = 'qoder'",
@@ -390,6 +415,7 @@ def _row_to_budget(row: sqlite3.Row) -> Dict[str, Any]:
         "cooldown_reason": row["cooldown_reason"] or "",
         "default_model": row["default_model"] or "",
         "role_hint": row["role_hint"] or AGENT_META.get(row["agent_id"], {}).get("default_role", ""),
+        "system_prompt": (row["system_prompt"] or "") if "system_prompt" in keys else "",
         "enabled": bool(row["enabled"]),
         "dormant": bool(row["dormant"]) if "dormant" in keys else False,
         "quota_preset": (row["quota_preset"] or "") if "quota_preset" in keys else "",
@@ -411,6 +437,7 @@ def update_budget(
     monthly_credit_limit: Optional[float] = None,
     default_model: Optional[str] = None,
     role_hint: Optional[str] = None,
+    system_prompt: Optional[str] = None,
     enabled: Optional[bool] = None,
     dormant: Optional[bool] = None,
     quota_preset: Optional[str] = None,
@@ -426,8 +453,8 @@ def update_budget(
             """
             INSERT INTO budgets (
                 agent_id, daily_token_limit, weekly_token_limit, monthly_credit_limit,
-                default_model, role_hint, enabled, dormant, quota_preset, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                default_model, role_hint, system_prompt, enabled, dormant, quota_preset, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 agent_id,
@@ -436,6 +463,7 @@ def update_budget(
                 max(0.0, float(monthly_credit_limit or 0.0)),
                 (default_model or "").strip(),
                 (role_hint or meta.get("default_role", "")).strip(),
+                (system_prompt or "").strip()[:8000],
                 1 if (True if enabled is None else enabled) else 0,
                 default_dormant,
                 (quota_preset or "").strip(),
@@ -460,6 +488,9 @@ def update_budget(
         if role_hint is not None:
             updates.append("role_hint = ?")
             params.append(role_hint.strip())
+        if system_prompt is not None:
+            updates.append("system_prompt = ?")
+            params.append(str(system_prompt).strip()[:8000])
         if enabled is not None:
             updates.append("enabled = ?")
             params.append(1 if enabled else 0)
@@ -1091,11 +1122,12 @@ def read_events_since(
 # ---------------------------------------------------------------------------
 
 def _row_to_watchdog_config(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
     return {
         "enabled": bool(row["enabled"]),
         "poll_interval_sec": int(row["poll_interval_sec"] or 3),
-        "yellow_tokens": int(row["yellow_tokens"] or 220000),
-        "red_tokens": int(row["red_tokens"] or 350000),
+        "yellow_tokens": int(row["yellow_tokens"] or 450000),
+        "red_tokens": int(row["red_tokens"] or 650000),
         "yellow_avg_latency_sec": int(row["yellow_avg_latency_sec"] or 45),
         "red_step_latency_sec": int(row["red_step_latency_sec"] or 90),
         "yellow_inflight_sec": int(row["yellow_inflight_sec"] or 60),
@@ -1107,6 +1139,7 @@ def _row_to_watchdog_config(row: sqlite3.Row) -> Dict[str, Any]:
         "notify_yellow": bool(row["notify_yellow"]),
         "notify_red": bool(row["notify_red"]),
         "notify_cooldown_min": int(row["notify_cooldown_min"] or 20),
+        "archive_after_days": int(row["archive_after_days"] or 3) if "archive_after_days" in keys else 3,
         "updated_at": row["updated_at"],
     }
 
@@ -1115,8 +1148,8 @@ def _default_watchdog_config() -> Dict[str, Any]:
     return {
         "enabled": True,
         "poll_interval_sec": 3,
-        "yellow_tokens": 220000,
-        "red_tokens": 350000,
+        "yellow_tokens": 450000,
+        "red_tokens": 650000,
         "yellow_avg_latency_sec": 45,
         "red_step_latency_sec": 90,
         "yellow_inflight_sec": 60,
@@ -1125,9 +1158,10 @@ def _default_watchdog_config() -> Dict[str, Any]:
         "compressor_agent": "zcode",
         "compressor_model": "",
         "notify_enabled": True,
-        "notify_yellow": True,
+        "notify_yellow": False,
         "notify_red": True,
         "notify_cooldown_min": 20,
+        "archive_after_days": 3,
         "updated_at": utc_now(),
     }
 
@@ -1155,6 +1189,7 @@ def update_watchdog_config(db: Optional[Path] = None, **fields: Any) -> Dict[str
         "yellow_inflight_sec": (10, 900),
         "red_inflight_sec": (15, 1200),
         "notify_cooldown_min": (1, 240),
+        "archive_after_days": (1, 30),
     }
     bool_fields = {"enabled", "auto_compress", "notify_enabled", "notify_yellow", "notify_red"}
     updates: List[str] = []
@@ -1272,6 +1307,8 @@ def _row_to_watchdog_session(row: sqlite3.Row) -> Dict[str, Any]:
         "handoff_version": int(row["handoff_version"] or 0),
         "redacted_count": int(row["redacted_count"] or 0),
         "compress_error": row["compress_error"] or "",
+        "archived": bool(row["archived"]) if "archived" in row.keys() else False,
+        "archived_at": row["archived_at"] if "archived_at" in row.keys() else None,
         "updated_at": row["updated_at"],
     }
 
@@ -1286,7 +1323,7 @@ _WATCHDOG_SESSION_COLS = {
     "parent_conv_id", "chain_root_id", "chain_depth", "chain_link_source",
     "compress_status", "last_compressed_step", "last_compressed_tokens",
     "last_compressed_at", "compressor_used", "handoff_path", "handoff_version",
-    "redacted_count", "compress_error",
+    "redacted_count", "compress_error", "archived", "archived_at",
 }
 
 
@@ -1303,11 +1340,14 @@ def list_watchdog_sessions(
     project_id: Optional[str] = None,
     workspace_path: Optional[str] = None,
     limit: int = 30,
+    include_archived: bool = False,
     db: Optional[Path] = None,
 ) -> List[Dict[str, Any]]:
     conn = _ensure_db(db)
     clauses: List[str] = []
     params: List[Any] = []
+    if not include_archived:
+        clauses.append("COALESCE(archived, 0) = 0")
     if project_id:
         clauses.append("project_id = ?")
         params.append(str(project_id))
@@ -1322,14 +1362,36 @@ def list_watchdog_sessions(
         SELECT * FROM watchdog_sessions
         {where}
         ORDER BY
-            CASE alert_level WHEN 'red' THEN 0 WHEN 'yellow' THEN 1 ELSE 2 END ASC,
             is_busy DESC,
-            COALESCE(last_modified_at, '') DESC
+            COALESCE(last_modified_at, '') DESC,
+            CASE alert_level WHEN 'red' THEN 0 WHEN 'yellow' THEN 1 ELSE 2 END ASC
         LIMIT ?
         """,
         params,
     ).fetchall()
     return [_row_to_watchdog_session(r) for r in rows]
+
+
+def archive_stale_watchdog_sessions(cutoff_iso: str, db: Optional[Path] = None) -> int:
+    """Marks non-busy sessions older than cutoff_iso as archived so they stop being tailed or compressed."""
+    conn = _ensure_db(db)
+    now = utc_now()
+    cur = conn.execute(
+        """
+        UPDATE watchdog_sessions
+        SET archived = 1,
+            archived_at = ?,
+            is_busy = 0,
+            updated_at = ?
+        WHERE COALESCE(archived, 0) = 0
+          AND is_busy = 0
+          AND COALESCE(last_modified_at, updated_at, '') != ''
+          AND COALESCE(last_modified_at, updated_at, '') < ?
+        """,
+        (now, now, str(cutoff_iso)),
+    )
+    conn.commit()
+    return int(cur.rowcount or 0)
 
 
 def upsert_watchdog_session(

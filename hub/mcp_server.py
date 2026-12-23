@@ -49,6 +49,7 @@ def _get_tools() -> List[Dict[str, Any]]:
                     "enabled": {"type": "boolean"},
                     "daily_token_limit": {"type": "integer"},
                     "role_hint": {"type": "string"},
+                    "system_prompt": {"type": "string", "description": "成员专属 Markdown 角色指导（每次调度自动注入）"},
                     "force": {"type": "boolean", "default": False},
                     "launch_app": {"type": "boolean", "default": False},
                 },
@@ -352,7 +353,7 @@ def _handle_tool_call(name: str, args: Dict[str, Any]) -> str:
                 cur = (list_budgets().get(aid) or {}).get("default_model") or ""
                 base = str(args["model"]) if args.get("model") is not None else (get_agent_models_info(aid, cur).get("currentModel") or "")
                 kwargs["default_model"] = normalize_model_spec(aid, base, effort=args.get("effort"))
-            for k in ("enabled", "daily_token_limit", "role_hint", "dormant", "quota_preset"):
+            for k in ("enabled", "daily_token_limit", "role_hint", "system_prompt", "dormant", "quota_preset"):
                 if args.get(k) is not None:
                     kwargs[k] = args[k]
             updated = update_budget(aid, **kwargs)

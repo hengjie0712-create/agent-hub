@@ -18,7 +18,13 @@ window.AgentHubApp = (function () {
     currentRun: null,
     activeTab: 'overview',
     launcherProfile: 'standard',
+    coreOpen: true,
     ecoOpen: false,
+    overviewShowAllRuns: false,
+    boardPromptOpen: false,
+    memberPersonaDirty: false,
+    memberPersonaPreview: false,
+    memberPersonaDraft: { role: '', prompt: '' },
     editAgentId: null,
     expandedSteps: new Set(),
     rawSteps: new Set(),
@@ -104,13 +110,50 @@ window.AgentHubApp = (function () {
     }
   }
 
+  function applyCoreState() {
+    const body = document.getElementById('sidebar-core');
+    const arrow = document.getElementById('core-arrow');
+    if (body) body.classList.toggle('collapsed', !STATE.coreOpen);
+    if (arrow) arrow.textContent = STATE.coreOpen ? '▴' : '▾';
+  }
+
+  function toggleCore() {
+    STATE.coreOpen = !STATE.coreOpen;
+    try { localStorage.setItem('agenthub_core_open', STATE.coreOpen ? '1' : '0'); } catch (_) {}
+    applyCoreState();
+  }
+
   function toggleEcosystem() {
     STATE.ecoOpen = !STATE.ecoOpen;
     document.getElementById('sidebar-eco').classList.toggle('collapsed', !STATE.ecoOpen);
     document.getElementById('eco-arrow').textContent = STATE.ecoOpen ? '▴' : '▾';
   }
 
+  function toggleOverviewAllRuns() {
+    STATE.overviewShowAllRuns = !STATE.overviewShowAllRuns;
+    UI.renderOverviewTab(STATE);
+  }
+
+  function toggleBoardPrompt() {
+    STATE.boardPromptOpen = !STATE.boardPromptOpen;
+    UI.renderBoardTab(STATE);
+  }
+
+  function openRunInBoard(runId) {
+    if (!runId) return;
+    STATE.selectedRunId = runId;
+    STATE.lastLaneSig = '';
+    STATE.boardPromptOpen = false;
+    UI.renderRunSwitcher(STATE);
+    switchTab('board');
+    loadRunDetail(runId);
+  }
+
   function selectAgent(id) {
+    if (STATE.selectedAgentId !== id) {
+      STATE.memberPersonaDirty = false;
+      STATE.memberPersonaPreview = false;
+    }
     STATE.selectedAgentId = id;
     UI.renderSidebar(STATE);
     if (STATE.activeTab !== 'members' && STATE.activeTab !== 'topology') {
@@ -121,12 +164,142 @@ window.AgentHubApp = (function () {
   }
 
   function inspectFromTopology(id) {
+    if (STATE.selectedAgentId !== id) {
+      STATE.memberPersonaDirty = false;
+      STATE.memberPersonaPreview = false;
+    }
     STATE.selectedAgentId = id;
     UI.renderSidebar(STATE);
     if (STATE.activeTab === 'topology') {
       TOPO.render(document.getElementById('tab-topology'), STATE);
     } else {
       switchTab('members');
+    }
+  }
+
+  function _syncDraftFromInputs() {
+    const rEl = document.getElementById('member-role-input');
+    const pEl = document.getElementById('member-sysprompt-input');
+    const a = UI.getAgent(STATE, STATE.selectedAgentId);
+    const b = a?.budget || {};
+    STATE.memberPersonaDraft = {
+      role: rEl ? rEl.value : (STATE.memberPersonaDirty ? STATE.memberPersonaDraft.role : (b.role_hint || '')),
+      prompt: pEl ? pEl.value : (STATE.memberPersonaDirty ? STATE.memberPersonaDraft.prompt : (b.system_prompt || ''))
+    };
+  }
+
+  function markMemberPersonaDirty() {
+    STATE.memberPersonaDirty = true;
+    _syncDraftFromInputs();
+    const curRole = (document.getElementById('member-role-input')?.value || '').trim();
+    document.querySelectorAll('.role-chip').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-role-label') === curRole);
+    });
+  }
+
+  function onMemberPersonaInput() {
+    markMemberPersonaDirty();
+    const pEl = document.getElementById('member-sysprompt-input');
+    const cEl = document.getElementById('persona-char-count');
+    if (pEl && cEl) cEl.textContent = String(pEl.value.length);
+  }
+
+  function pickRolePreset(label) {
+    const rEl = document.getElementById('member-role-input');
+    const pEl = document.getElementById('member-sysprompt-input');
+    if (rEl) rEl.value = label;
+    STATE.memberPersonaDirty = true;
+    document.querySelectorAll('.role-chip').forEach(btn => {
+      btn.classList.toggle('active', btn.getAttribute('data-role-label') === label);
+    });
+    const preset = (UI.ROLE_PRESETS || []).find(p => p.label === label);
+    if (preset && pEl && !pEl.value.trim()) {
+      pEl.value = preset.template;
+      const cEl = document.getElementById('persona-char-count');
+      if (cEl) cEl.textContent = String(pEl.value.length);
+    }
+    _syncDraftFromInputs();
+  }
+
+  function applySelectedRoleTemplate() {
+    const roleVal = (document.getElementById('member-role-input')?.value || STATE.memberPersonaDraft.role || '').trim();
+    const preset = (UI.ROLE_PRESETS || []).find(p => p.label === roleVal);
+    if (!preset) {
+      toast('请先点击上方一个预设角色标签');
+      return;
+    }
+    STATE.memberPersonaPreview = false;
+    STATE.memberPersonaDirty = true;
+    STATE.memberPersonaDraft = { role: preset.label, prompt: preset.template };
+    const prevDirty = STATE.memberPersonaDirty;
+    STATE.memberPersonaDirty = false;
+    UI.renderMembersTab(STATE);
+    const rEl = document.getElementById('member-role-input');
+    const pEl = document.getElementById('member-sysprompt-input');
+    if (rEl) rEl.value = preset.label;
+    if (pEl) pEl.value = preset.template;
+    const cEl = document.getElementById('persona-char-count');
+    if (cEl) cEl.textContent = String(preset.template.length);
+    STATE.memberPersonaDirty = prevDirty;
+    toast(`已套用「${preset.label}」模板（记得点保存）`);
+  }
+
+  function toggleMemberPersonaPreview() {
+    _syncDraftFromInputs();
+    const draft = { ...STATE.memberPersonaDraft };
+    const wasDirty = STATE.memberPersonaDirty;
+    STATE.memberPersonaPreview = !STATE.memberPersonaPreview;
+    const a = UI.getAgent(STATE, STATE.selectedAgentId);
+    const origBudget = a ? { ...(a.budget || {}) } : null;
+    if (a && wasDirty) {
+      a.budget = { ...(a.budget || {}), role_hint: draft.role, system_prompt: draft.prompt };
+    }
+    STATE.memberPersonaDirty = false;
+    UI.renderMembersTab(STATE);
+    if (a && origBudget && wasDirty) {
+      a.budget = origBudget;
+      STATE.memberPersonaDirty = true;
+      STATE.memberPersonaDraft = draft;
+    }
+  }
+
+  function clearMemberPersona() {
+    STATE.memberPersonaPreview = false;
+    STATE.memberPersonaDirty = true;
+    const rEl = document.getElementById('member-role-input');
+    const pEl = document.getElementById('member-sysprompt-input');
+    if (pEl) {
+      pEl.value = '';
+      const cEl = document.getElementById('persona-char-count');
+      if (cEl) cEl.textContent = '0';
+    } else {
+      STATE.memberPersonaDraft = { role: rEl ? rEl.value : STATE.memberPersonaDraft.role, prompt: '' };
+      toggleMemberPersonaPreview();
+      return;
+    }
+    _syncDraftFromInputs();
+    toast('已清空草稿（点击「保存角色与指导」生效）');
+  }
+
+  async function saveMemberPersona(agentId) {
+    _syncDraftFromInputs();
+    const roleVal = (document.getElementById('member-role-input')?.value ?? STATE.memberPersonaDraft.role ?? '').trim();
+    const promptVal = (document.getElementById('member-sysprompt-input')?.value ?? STATE.memberPersonaDraft.prompt ?? '').trim();
+    try {
+      const res = await API.request(`/api/budgets/${encodeURIComponent(agentId)}`, {
+        method: 'POST',
+        body: JSON.stringify({ role_hint: roleVal, system_prompt: promptVal })
+      });
+      const a = UI.getAgent(STATE, agentId);
+      if (a && res.budget) a.budget = res.budget;
+      STATE.memberPersonaDirty = false;
+      STATE.memberPersonaPreview = false;
+      STATE.memberPersonaDraft = { role: roleVal, prompt: promptVal };
+      UI.renderSidebar(STATE);
+      renderActiveTab();
+      toast(promptVal ? `已保存 ${a?.name || agentId} 的角色与专属 Markdown 指导` : `已保存 ${a?.name || agentId} 的角色定位`);
+    } catch (err) {
+      toast(`保存失败：${err.message}`);
     }
   }
 
@@ -596,13 +769,14 @@ window.AgentHubApp = (function () {
     _populateWatchdogModelSelects(curAgent, cfg.compressor_model || '');
     document.getElementById('wc-enabled').value = cfg.enabled === false ? '0' : '1';
     document.getElementById('wc-auto-compress').value = cfg.auto_compress === false ? '0' : '1';
-    document.getElementById('wc-notify-yellow').value = cfg.notify_yellow === false ? '0' : '1';
+    document.getElementById('wc-notify-yellow').value = cfg.notify_yellow ? '1' : '0';
     document.getElementById('wc-notify-red').value = cfg.notify_red === false ? '0' : '1';
-    document.getElementById('wc-yellow-tok').value = cfg.yellow_tokens || 220000;
-    document.getElementById('wc-red-tok').value = cfg.red_tokens || 350000;
+    document.getElementById('wc-yellow-tok').value = cfg.yellow_tokens || 450000;
+    document.getElementById('wc-red-tok').value = cfg.red_tokens || 650000;
     document.getElementById('wc-yellow-lat').value = cfg.yellow_avg_latency_sec || 45;
     document.getElementById('wc-red-lat').value = cfg.red_step_latency_sec || 90;
     document.getElementById('wc-cooldown').value = cfg.notify_cooldown_min || 20;
+    document.getElementById('wc-archive-days').value = cfg.archive_after_days || 3;
     document.getElementById('watchdog-cfg-modal').classList.add('open');
   }
   function closeWatchdogConfig() {
@@ -628,11 +802,12 @@ window.AgentHubApp = (function () {
       auto_compress: document.getElementById('wc-auto-compress').value === '1',
       notify_yellow: document.getElementById('wc-notify-yellow').value === '1',
       notify_red: document.getElementById('wc-notify-red').value === '1',
-      yellow_tokens: Number(document.getElementById('wc-yellow-tok').value || 220000),
-      red_tokens: Number(document.getElementById('wc-red-tok').value || 350000),
+      yellow_tokens: Number(document.getElementById('wc-yellow-tok').value || 450000),
+      red_tokens: Number(document.getElementById('wc-red-tok').value || 650000),
       yellow_avg_latency_sec: Number(document.getElementById('wc-yellow-lat').value || 45),
       red_step_latency_sec: Number(document.getElementById('wc-red-lat').value || 90),
-      notify_cooldown_min: Number(document.getElementById('wc-cooldown').value || 20)
+      notify_cooldown_min: Number(document.getElementById('wc-cooldown').value || 20),
+      archive_after_days: Number(document.getElementById('wc-archive-days').value || 3)
     };
     try {
       await API.request('/api/watchdog/config', { method: 'POST', body: JSON.stringify(payload) });
@@ -705,6 +880,11 @@ window.AgentHubApp = (function () {
   function init() {
     let savedTheme = 'system';
     try { savedTheme = localStorage.getItem('agenthub_theme') || 'system'; } catch (_) {}
+    try {
+      const savedCore = localStorage.getItem('agenthub_core_open');
+      if (savedCore === '0') STATE.coreOpen = false;
+    } catch (_) {}
+    applyCoreState();
     applyTheme(savedTheme);
     window.addEventListener('resize', updateTabIndicator);
     document.addEventListener('keydown', e => {
@@ -778,7 +958,10 @@ window.AgentHubApp = (function () {
   }
 
   return {
-    init, applyTheme, switchTab, toggleEcosystem, selectAgent, inspectFromTopology, jumpToStep,
+    init, applyTheme, switchTab, toggleCore, toggleEcosystem, toggleOverviewAllRuns, toggleBoardPrompt, openRunInBoard,
+    selectAgent, inspectFromTopology, jumpToStep,
+    pickRolePreset, applySelectedRoleTemplate, markMemberPersonaDirty, onMemberPersonaInput,
+    toggleMemberPersonaPreview, clearMemberPersona, saveMemberPersona,
     onSelectRunChange, toggleStepExpand, toggleStepRaw,
     openLauncher, closeLauncher, setLauncherProfile, submitLauncher,
     confirmHitl, closeHitlBar, pauseRun, resumeRun, submitFollowup, cancelActiveRun,

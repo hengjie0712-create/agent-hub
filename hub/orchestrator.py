@@ -13,6 +13,7 @@ from . import AGENT_META, AGENT_ORDER, events, get_agent_order
 from .handoff import redact_secrets
 from .worktree import create_run_worktrees
 from .adapters import (
+    apply_agent_persona,
     cancel_run_processes,
     clear_cancel_flag,
     is_cancelled,
@@ -402,9 +403,11 @@ def _run_round_parallel(
             touch_run_heartbeat(run_id)
             update_step(sid, last_activity_at=utc_now())
 
+        role_txt = _agent_role(aid, roles, budgets)
+        final_prompt = apply_agent_persona(agent_prompts[aid], aid, budgets, role_label=role_txt)
         res = run_agent(
             aid,
-            agent_prompts[aid],
+            final_prompt,
             cwd=target_cwd,
             mode=mode,
             allow_read_tools=allow_read_tools,

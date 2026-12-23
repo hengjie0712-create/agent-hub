@@ -683,6 +683,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     "yellow_inflight_sec", "red_inflight_sec",
                     "auto_compress", "compressor_agent",
                     "notify_enabled", "notify_yellow", "notify_red", "notify_cooldown_min",
+                    "archive_after_days",
                 ):
                     if field in body and body.get(field) is not None:
                         cfg_kwargs[field] = body.get(field)
@@ -698,6 +699,10 @@ class HubHandler(BaseHTTPRequestHandler):
                 elif "compressor_effort" in body and body.get("compressor_effort") is not None:
                     pass
                 updated_cfg = update_watchdog_config(**cfg_kwargs)
+                try:
+                    poll_once(allow_compress=False)
+                except Exception:
+                    pass
                 self._send_json({"ok": True, "config": updated_cfg})
                 return
 
@@ -799,7 +804,7 @@ class HubHandler(BaseHTTPRequestHandler):
                     normalized_model = normalize_model_spec(aid, raw_spec, effort=effort)
 
                 kwargs: Dict[str, Any] = {}
-                for field in ("daily_token_limit", "weekly_token_limit", "monthly_credit_limit", "role_hint", "enabled"):
+                for field in ("daily_token_limit", "weekly_token_limit", "monthly_credit_limit", "role_hint", "system_prompt", "enabled"):
                     if field in body and body.get(field) is not None:
                         kwargs[field] = body.get(field)
                 if "dormant" in body and body.get("dormant") is not None:

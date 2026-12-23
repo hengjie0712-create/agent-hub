@@ -25,6 +25,7 @@ struct HubWatchdogSummaryDTO: Decodable {
     let redCount: Int?
     let yellowCount: Int?
     let trackedCount: Int?
+    let notifyYellow: Bool?
     let compressorAgent: String?
     let compressorModel: String?
     let topAlert: HubWatchdogTopAlertDTO?
@@ -222,6 +223,7 @@ final class AppModel: ObservableObject {
     @Published private(set) var modelSavingAgent: String?
     @Published private(set) var watchdogRedCount = 0
     @Published private(set) var watchdogYellowCount = 0
+    @Published private(set) var watchdogNotifyYellow = false
     @Published private(set) var watchdogTopAlert: HubWatchdogTopAlertDTO?
     @Published private(set) var pendingNotificationAlert: HubWatchdogTopAlertDTO?
     private var lastNotifiedAlertKey = ""
@@ -577,8 +579,9 @@ final class AppModel: ObservableObject {
             if let wd = overview.watchdog {
                 watchdogRedCount = wd.redCount ?? 0
                 watchdogYellowCount = wd.yellowCount ?? 0
+                watchdogNotifyYellow = wd.notifyYellow ?? false
                 watchdogTopAlert = wd.topAlert
-                if let top = wd.topAlert, let lvl = top.alert_level, lvl == "yellow" || lvl == "red" {
+                if let top = wd.topAlert, let lvl = top.alert_level, lvl == "red" || (lvl == "yellow" && watchdogNotifyYellow) {
                     let tsKey = top.last_alert_at ?? ""
                     let key = "\(top.conversation_id)|\(lvl)|\(tsKey)"
                     if !tsKey.isEmpty && key != lastNotifiedAlertKey {
@@ -589,6 +592,7 @@ final class AppModel: ObservableObject {
             } else {
                 watchdogRedCount = 0
                 watchdogYellowCount = 0
+                watchdogNotifyYellow = false
                 watchdogTopAlert = nil
             }
         } catch {

@@ -13,7 +13,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import AGENT_META, events, resolve_python
-from .adapters import cancel_run_processes, clear_cancel_flag, is_cancelled, normalize_model_spec, run_agent
+from .adapters import apply_agent_persona, cancel_run_processes, clear_cancel_flag, is_cancelled, normalize_model_spec, run_agent
 from .db import (
     consume_steering,
     create_step,
@@ -354,9 +354,15 @@ def execute_worker_run(run_id: str) -> int:
                 _mark_paused_local(run_id)
                 cancel_run_processes(run_id)
 
+        final_prompt = apply_agent_persona(
+            prompt,
+            agent_id,
+            budgets,
+            role_label=str((budgets.get(agent_id) or {}).get("role_hint") or ""),
+        )
         res = run_agent(
             agent_id,
-            prompt,
+            final_prompt,
             cwd=cwd,
             mode=exec_mode,
             allow_read_tools=allow_read_tools,

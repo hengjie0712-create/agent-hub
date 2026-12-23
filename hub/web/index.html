@@ -36,9 +36,6 @@
       <span class="brand-title">Agent Hub</span>
       <span class="brand-ver">v0.8</span>
     </div>
-    <select class="run-pill-select" id="run-switcher" onchange="window.AgentHubApp.onSelectRunChange(this.value)" title="切换任务">
-      <option value="">暂无任务记录</option>
-    </select>
     <button class="btn btn-primary btn-xs" id="btn-new-task" onclick="window.AgentHubApp.openLauncher('', 'standard')">+ 新建任务 <span class="kbd">⌘K</span></button>
   </div>
 
@@ -70,8 +67,11 @@
 <div class="workspace">
   <aside class="sidebar">
     <div class="nav-group">
-      <div class="nav-label"><span>COMMAND CORE</span><span id="count-core">(1)</span></div>
-      <div id="sidebar-core"><div class="skeleton skeleton-row"></div></div>
+      <div class="nav-label nav-toggle" onclick="window.AgentHubApp.toggleCore()">
+        <span>COMMAND CORE <span id="count-core">(1)</span></span>
+        <span id="core-arrow">▴</span>
+      </div>
+      <div class="sidebar-group-body" id="sidebar-core"><div class="skeleton skeleton-row"></div></div>
     </div>
     <div class="nav-group">
       <div class="nav-label"><span>ACTIVE FLEET</span><span id="count-active">(0)</span></div>
@@ -108,6 +108,17 @@
     <div class="tab-viewport" id="view-overview"><div id="tab-overview"></div></div>
 
     <div class="board-wrap" id="view-board" style="display:none">
+      <div class="board-context-bar" id="board-context-bar">
+        <div class="board-ctx-row">
+          <span class="card-kicker" style="margin:0;flex-shrink:0">当前任务</span>
+          <select class="run-pill-select board-run-select" id="run-switcher" onchange="window.AgentHubApp.onSelectRunChange(this.value)" title="切换任务">
+            <option value="">暂无任务记录</option>
+          </select>
+          <div class="board-ctx-pills" id="board-ctx-pills"></div>
+          <div class="board-ctx-actions" id="board-ctx-actions"></div>
+        </div>
+        <div id="board-ctx-detail"></div>
+      </div>
       <div class="board-scroll"><div class="board-inner" id="board-inner"></div></div>
       <div id="followup-bar">
         <div class="followup-inner">
@@ -283,11 +294,11 @@
       <label><span class="field-lbl">启用看门狗</span>
         <select class="ctl" id="wc-enabled"><option value="1">开启</option><option value="0">关闭</option></select>
       </label>
-      <label><span class="field-lbl">后台自动增量压缩</span>
+      <label><span class="field-lbl">红灯时自动增量压缩</span>
         <select class="ctl" id="wc-auto-compress"><option value="1">开启</option><option value="0">关闭</option></select>
       </label>
       <label><span class="field-lbl">黄灯系统弹窗提醒</span>
-        <select class="ctl" id="wc-notify-yellow"><option value="1">开启（推荐 B）</option><option value="0">关闭（静默）</option></select>
+        <select class="ctl" id="wc-notify-yellow"><option value="0">关闭（推荐 · 仅红灯提醒）</option><option value="1">开启</option></select>
       </label>
       <label><span class="field-lbl">红灯系统弹窗提醒</span>
         <select class="ctl" id="wc-notify-red"><option value="1">开启</option><option value="0">关闭</option></select>
@@ -304,8 +315,11 @@
       <label><span class="field-lbl">红灯单步 (秒)</span>
         <input class="ctl" type="number" id="wc-red-lat" min="10" max="900" />
       </label>
-      <label class="form-full"><span class="field-lbl">红灯重复提醒冷却 (分钟)</span>
+      <label><span class="field-lbl">红灯重复提醒冷却 (分钟)</span>
         <input class="ctl" type="number" id="wc-cooldown" min="1" max="240" />
+      </label>
+      <label><span class="field-lbl">无新对话自动归档 (天)</span>
+        <input class="ctl" type="number" id="wc-archive-days" min="1" max="30" />
       </label>
     </div>
     <div class="modal-foot">
