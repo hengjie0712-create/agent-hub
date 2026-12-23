@@ -1,0 +1,28 @@
+#!/bin/sh
+set -eu
+
+PY=""
+for cand in \
+  "${HOME}/.local/share/uv/python"/cpython-3.12*/bin/python3.12 \
+  "${HOME}/.local/share/uv/python"/cpython-3.*/bin/python3; do
+  if [ -x "$cand" ]; then
+    PY="$cand"
+    break
+  fi
+done
+[ -n "$PY" ] || PY="$(command -v python3)"
+
+if [ -d "/Applications/AgentHub.app/Contents/Resources/hub" ]; then
+  HUB_PARENT="/Applications/AgentHub.app/Contents/Resources"
+elif [ -d "${HOME}/Desktop/Agent Hub/hub" ]; then
+  HUB_PARENT="${HOME}/Desktop/Agent Hub"
+else
+  echo "Agent Hub engine not found" >&2
+  exit 1
+fi
+
+export PYTHONPATH="${HUB_PARENT}${PYTHONPATH:+:$PYTHONPATH}"
+if [ -x "/Applications/AgentHub.app/Contents/MacOS/AgentHub" ]; then
+  export AGENTHUB_BIN="/Applications/AgentHub.app/Contents/MacOS/AgentHub"
+fi
+exec "$PY" -m hub.mcp_server

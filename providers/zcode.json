@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "id": "zcode",
+  "name": "ZCode",
+  "short": "ZCode",
+  "bundle_id": "dev.zcode.desktop",
+  "color": "#7c3aed",
+  "default_role": "长程推理与系统设计",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "安装 ZCode 桌面端并配置 ~/.local/bin/zcode 后执行 `zcode login bigmodel`",
+  "order": 20,
+  "specialty_ranks": {
+    "code": 1,
+    "code_review": 1,
+    "verify": 1,
+    "analysis": 1,
+    "research": 1,
+    "plan": 1,
+    "doc": 1,
+    "frontend": 2,
+    "ui": 2,
+    "design": 2,
+    "ideation": 2,
+    "draft": 2,
+    "general": 1
+  },
+  "discovery": {
+    "binary": "zcode",
+    "fallback_paths": ["~/.local/bin/zcode"],
+    "needs_setup_check": "zcode_cli_config"
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "stream", "live_models"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "lite-14e", "label": "轻量 14亿/周", "unit": "tokens", "period": "week", "limit": 1400000000},
+      {"id": "std-28e", "label": "Coding Plan 标准 28亿/周", "unit": "tokens", "period": "week", "limit": 2800000000, "default": true},
+      {"id": "max-60e", "label": "Max 60亿/周", "unit": "tokens", "period": "week", "limit": 6000000000}
+    ]
+  },
+  "usage": {
+    "source": "native",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": false,
+      "reasoning_in_output": true
+    }
+  },
+  "models": {
+    "source": "live_zcode",
+    "default_model": "GLM-5.3",
+    "default_effort": "high",
+    "efforts": ["low", "high", "max"],
+    "options": []
+  },
+  "invoke": {
+    "adapter": "builtin",
+    "stream_format": "text",
+    "base_args": [],
+    "model_flag": null,
+    "effort_flag": null,
+    "cwd_flag": "--cwd",
+    "readonly_args": ["--mode", "plan"],
+    "readonly_tools_args": [],
+    "write_args": ["--mode", "edit"],
+    "prompt_mode": "flag:-p",
+    "env_allowlist": ["ZCODE_PERSONAL_PROVIDER_CONFIG_FILE"]
+  }
+}

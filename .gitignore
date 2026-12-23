@@ -1,0 +1,20 @@
+# Build output
+.build/
+dist/
+
+# Python bytecode
+__pycache__/
+*.py[cod]
+
+# Scratch output from --snapshot runs
+scratch/
+
+# macOS metadata
+.DS_Store
+
+# Legacy CLI_manager archive / patch
+agenthub-cli-manager.zip
+agenthub.patch
+
+# Legacy local screenshots (contain personal session titles, unreferenced)
+docs/*.png

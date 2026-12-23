@@ -1,0 +1,237 @@
+import Foundation
+
+/// WorkBuddy (bundle `com.tencent.workbuddy.mac`).
+///
+/// Sessions are in `~/.workbuddy/workbuddy.db`; `workbuddy://chat/<id>` reopens one of them. Each
+/// session's transcript under `~/.workbuddy/projects` records every model call with its token
+/// usage, and `session_usage.credit_json` holds the credits a session consumed.
+public struct WorkBuddyProvider: AgentProvider {
+    public let descriptor = AgentDescriptor(id: .workbuddy, name: "WorkBuddy", bundleID: "com.tencent.workbuddy.mac")
+
+    private let home: URL
+
+    public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
+    }
+
+    private var database: URL { home.appendingPathComponent(".workbuddy/workbuddy.db") }
+    private var transcripts: URL { home.appendingPathComponent(".workbuddy/projects", isDirectory: true) }
+
+    private static let usageMarker = Array(#""usage""#.utf8)
+
+    public func loadSessions(limit: Int) throws -> [AgentSession] {
+        let reader = try SQLiteReader.open(database.path)
+        var sessions: [AgentSession] = []
+        try reader.queryRows("""
+            select id, custom_title, title, cwd, updated_at, status
+            from sessions
+            where deleted_at is null and coalesce(is_background_automation, 0) = 0
+            order by updated_at desc
+            limit \(max(limit, 1))
+            """) { stmt in
+            guard let id = SQLiteReader.columnString(stmt, 0),
+                  let title = nonEmpty(SQLiteReader.columnString(stmt, 1))
+                    ?? nonEmpty(SQLiteReader.columnString(stmt, 2)) else { return }
+            sessions.append(AgentSession(
+                agent: .workbuddy, sessionID: id, title: title,
+                project: SQLiteReader.columnString(stmt, 3).map(basename),
+                updatedAt: SQLiteReader.columnDate(stmt, 4) ?? .distantPast,
+                isActive: isActiveStatus(SQLiteReader.columnString(stmt, 5)),
+                openURL: URL(string: "workbuddy://chat/\(TextEncoding.pathComponent(id))")))
+        }
+        return sessions
+    }
+
+    public func loadUsage() throws -> UsageReport {
+        var events: [UsageEvent] = []
+        var livePaths = Set<String>()
+
+        // Tokens: every model response in a transcript carries the usage of that call. WorkBuddy's
+        // `input_tokens` is the whole prompt, cached part included (`total_tokens` = input + output).
+        if let enumerator = FileManager.default.enumerator(at: transcripts, includingPropertiesForKeys: nil) {
+            for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+                livePaths.insert(url.path)
+                events += ScanCache.shared.workBuddyEvents(for: url, loader: Self.readTranscript)
+            }
+        }
+        ScanCache.shared.pruneWorkBuddy(under: transcripts.path, keeping: livePaths)
+        ScanCache.shared.flushIfDirty()
+
+        // Credits: a per-session ledger, so they are dated by the session's last update.
+        if FileManager.default.fileExists(atPath: database.path) {
+            let reader = try SQLiteReader.open(database.path)
+            try reader.queryRows("""
+                select s.updated_at, u.credit_json
+                from session_usage u join sessions s on s.id = u.session_id
+                where u.credit_json is not null
+                """) { stmt in
+                guard let raw = SQLiteReader.columnString(stmt, 1),
+                      let ledger = JSONCoding.decode(Data(raw.utf8)) else { return }
+                let credits = ledger.values.compactMap { $0 as? NSNumber }.reduce(0) { $0 + $1.doubleValue }
+                guard credits > 0 else { return }
+                events.append(UsageEvent(date: SQLiteReader.columnDate(stmt, 0) ?? .distantPast, credits: credits))
+            }
+        }
+
+        return UsageReport(events: events, notes: ["token 按每次模型响应记录", "积分按会话的最后更新时间归档"])
+    }
+
+    private static func readTranscript(_ url: URL) throws -> [UsageEvent] {
+        var events: [UsageEvent] = []
+        try MappedLineScanner.scan(url: url, byteLimit: 512 << 20) { line in
+            guard rawBufferContains(line, usageMarker),
+                  let object = withNoCopyData(line, JSONCoding.decode),
+                  let usage = (object["message"] as? [String: Any])?["usage"] as? [String: Any]
+            else { return true }
+            func count(_ key: String) -> Int { (usage[key] as? NSNumber)?.intValue ?? 0 }
+            let cached = count("cache_read_input_tokens"), output = count("output_tokens")
+            let input = count("input_tokens") - cached
+            guard input + output > 0 else { return true }
+            let date = (object["timestamp"] as? NSNumber).map { DateParsing.epoch($0.int64Value) } ?? .distantPast
+            events.append(UsageEvent(date: date, input: input, cached: cached, output: output))
+            return true
+        }
+        return events
+    }
+}
+
+/// Qoder CN (bundle `com.qodercn.app`).
+///
+/// Chat sessions are in the app's `main.sqlite`, which also keeps the tokens and credits of each
+/// turn. No deep link to a conversation is known, so sessions reopen by switching to the app.
+public struct QoderProvider: AgentProvider {
+    public let descriptor = AgentDescriptor(id: .qoder, name: "Qoder CN", bundleID: "com.qodercn.app")
+
+    private let home: URL
+
+    public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
+    }
+
+    private var database: URL {
+        home.appendingPathComponent("Library/Application Support/com.qodercn.app.stable/main.sqlite")
+    }
+
+    public func loadSessions(limit: Int) throws -> [AgentSession] {
+        let reader = try SQLiteReader.open(database.path)
+        var sessions: [AgentSession] = []
+        try reader.queryRows("""
+            select s.session_id, s.title, s.cwd, s.updated_at, s.created_at,
+                   exists(select 1 from chat_session_active_turns t where t.session_id = s.session_id) as active
+            from chat_sessions s
+            where s.deleted_at is null and s.archived = 0 and s.session_kind = 'standard'
+            order by s.updated_at desc
+            limit \(max(limit, 1))
+            """) { stmt in
+            guard let id = SQLiteReader.columnString(stmt, 0) else { return }
+            sessions.append(AgentSession(
+                agent: .qoder, sessionID: id,
+                title: nonEmpty(SQLiteReader.columnString(stmt, 1)) ?? "无标题",
+                project: SQLiteReader.columnString(stmt, 2).map(basename),
+                updatedAt: SQLiteReader.columnDate(stmt, 3) ?? SQLiteReader.columnDate(stmt, 4) ?? .distantPast,
+                isActive: SQLiteReader.columnInt(stmt, 5) == 1,
+                openURL: nil))
+        }
+        return sessions
+    }
+
+    public func loadUsage() throws -> UsageReport {
+        let reader = try SQLiteReader.open(database.path)
+        var events: [UsageEvent] = []
+        // Every message of a turn repeats the turn's totals, so collapse each turn to its largest value.
+        try reader.queryRows("""
+            select coalesce(turn_id, message_id) as turn,
+                   max(turn_total_tokens) as tokens, max(turn_credits) as credits,
+                   max(coalesce(turn_started_at, created_at)) as at
+            from chat_session_messages
+            where turn_total_tokens is not null or turn_credits is not null
+            group by turn
+            """) { stmt in
+            let tokens = Int(SQLiteReader.columnInt(stmt, 1) ?? 0)
+            let credits = SQLiteReader.columnDouble(stmt, 2) ?? 0
+            guard tokens > 0 || credits > 0 else { return }
+            events.append(UsageEvent(date: SQLiteReader.columnDate(stmt, 3) ?? .distantPast, unspecified: tokens, credits: credits))
+        }
+        return UsageReport(events: events, notes: ["Qoder 只记录每轮的 token 总量，不区分输入和输出"])
+    }
+}
+
+/// MiniMax Code (bundle `com.minimax.agent.cn`).
+///
+/// Sessions and per-request token usage (with model cost) are in `~/.minimax/v2/sqlite/runtime-state.sqlite`.
+public struct MiniMaxProvider: AgentProvider {
+    public let descriptor = AgentDescriptor(id: .minimax, name: "MiniMax Code", bundleID: "com.minimax.agent.cn")
+
+    private let home: URL
+
+    public init(home: URL = FileManager.default.homeDirectoryForCurrentUser) {
+        self.home = home
+    }
+
+    private var database: URL { home.appendingPathComponent(".minimax/v2/sqlite/runtime-state.sqlite") }
+
+    public func loadSessions(limit: Int) throws -> [AgentSession] {
+        let reader = try SQLiteReader.open(database.path)
+        var sessions: [AgentSession] = []
+        try reader.queryRows("""
+            select session_id, title, status, workspace_dir, updated_at_ms, created_at_ms
+            from local_runtime_sessions
+            where archived = 0 and visibility = 'visible' and session_kind = 'conversation'
+            order by updated_at_ms desc
+            limit \(max(limit, 1))
+            """) { stmt in
+            guard let id = SQLiteReader.columnString(stmt, 0) else { return }
+            sessions.append(AgentSession(
+                agent: .minimax, sessionID: id,
+                title: Self.normalizeTitle(SQLiteReader.columnString(stmt, 1)),
+                project: SQLiteReader.columnString(stmt, 3).map(basename),
+                updatedAt: SQLiteReader.columnDate(stmt, 4) ?? SQLiteReader.columnDate(stmt, 5) ?? .distantPast,
+                isActive: isActiveStatus(SQLiteReader.columnString(stmt, 2)),
+                openURL: nil))
+        }
+        return sessions
+    }
+
+    /// Cleans verbose boilerplate on delegated review sessions so list rows stay distinguishable.
+    static func normalizeTitle(_ raw: String?) -> String {
+        guard let title = nonEmpty(raw) else { return "无标题" }
+        let prefix = "你现在作为独立复核专家"
+        guard title.hasPrefix(prefix) else { return title }
+        for marker in ["审核重点：", "审核重点:"] {
+            if let range = title.range(of: marker) {
+                let focus = trimmed(String(title[range.upperBound...]))
+                if !focus.isEmpty {
+                    return focus.hasPrefix("独立复核")
+                        ? String(focus.prefix(60))
+                        : "独立复核 · " + String(focus.prefix(54))
+                }
+            }
+        }
+        if let start = title.range(of: "（类型："), let end = title[start.upperBound...].range(of: "）") {
+            let kind = trimmed(String(title[start.upperBound..<end.lowerBound]))
+            if !kind.isEmpty { return "独立复核 · \(kind)" }
+        }
+        let rest = trimmed(String(title.dropFirst(prefix.count)))
+        return rest.isEmpty ? "独立复核" : "独立复核 · " + String(rest.prefix(54))
+    }
+
+    public func loadUsage() throws -> UsageReport {
+        let reader = try SQLiteReader.open(database.path)
+        var events: [UsageEvent] = []
+        try reader.queryRows("""
+            select ts, input_tokens, output_tokens, reasoning_tokens, cache_read_tokens, cache_write_tokens, cost_usd
+            from local_runtime_token_usage
+            """) { stmt in
+            guard let date = SQLiteReader.columnDate(stmt, 0) else { return }
+            events.append(UsageEvent(
+                date: date,
+                input: Int(SQLiteReader.columnInt(stmt, 1) ?? 0),
+                cached: Int(SQLiteReader.columnInt(stmt, 4) ?? 0),
+                cacheWrite: Int(SQLiteReader.columnInt(stmt, 5) ?? 0),
+                output: Int(SQLiteReader.columnInt(stmt, 2) ?? 0),
+                reasoning: Int(SQLiteReader.columnInt(stmt, 3) ?? 0),
+                costUSD: SQLiteReader.columnDouble(stmt, 6) ?? 0))
+        }
+        return UsageReport(events: events, notes: ["按每次模型请求记录；一轮对话结束后才入库"])
+    }
+}

@@ -1,0 +1,86 @@
+{
+  "schema_version": 1,
+  "id": "workbuddy",
+  "name": "WorkBuddy",
+  "short": "WorkBuddy",
+  "bundle_id": "com.tencent.workbuddy.cn",
+  "color": "#059669",
+  "default_role": "全栈方案与多模型视角",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "安装 WorkBuddy 桌面端或 `codebuddy` CLI",
+  "order": 30,
+  "specialty_ranks": {
+    "code": 2,
+    "code_review": 2,
+    "verify": 2,
+    "analysis": 2,
+    "research": 2,
+    "plan": 2,
+    "doc": 2,
+    "frontend": 3,
+    "ui": 3,
+    "design": 3,
+    "ideation": 3,
+    "draft": 3,
+    "general": 2
+  },
+  "discovery": {
+    "binary": "codebuddy",
+    "fallback_paths": ["~/.local/bin/codebuddy"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "stream"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "std-1000", "label": "1000 积分包", "unit": "credits", "period": "month", "limit": 1000.0},
+      {"id": "pro-2000", "label": "2000 积分包", "unit": "credits", "period": "month", "limit": 2000.0, "default": true},
+      {"id": "max-5000", "label": "5000 积分包", "unit": "credits", "period": "month", "limit": 5000.0}
+    ]
+  },
+  "usage": {
+    "source": "native",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": false,
+      "reasoning_in_output": true
+    }
+  },
+  "models": {
+    "source": "static",
+    "default_model": "",
+    "default_effort": "",
+    "efforts": ["low", "medium", "high", "xhigh", "max"],
+    "options": [
+      {"id": "glm-5.3", "label": "glm-5.3", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "glm-5.4", "label": "glm-5.4", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "glm-5.3-flash", "label": "glm-5.3-flash", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "kimi-k3.1-pro", "label": "kimi-k3.1-pro", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "kimi-k3-2", "label": "kimi-k3-2", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "minimax-m4", "label": "minimax-m4", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "deepseek-v4-pro", "label": "deepseek-v4-pro", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "deepseek-v4.1-flash", "label": "deepseek-v4.1-flash", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "qwen4-max", "label": "qwen4-max", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "step-5", "label": "step-5", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "hy4std", "label": "hy4std", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "hy4flash", "label": "hy4flash", "efforts": ["low", "medium", "high", "xhigh", "max"]}
+    ]
+  },
+  "invoke": {
+    "adapter": "builtin",
+    "stream_format": "stream-json",
+    "base_args": ["-p", "--output-format", "stream-json", "--include-partial-messages"],
+    "model_flag": "--model",
+    "effort_flag": "--effort",
+    "cwd_flag": null,
+    "readonly_args": ["--max-turns", "8"],
+    "readonly_tools_args": ["--tools", "Read,Glob,Grep"],
+    "write_args": ["--permission-mode", "acceptEdits"],
+    "prompt_mode": "arg",
+    "env_allowlist": []
+  }
+}

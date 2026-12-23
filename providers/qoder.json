@@ -1,0 +1,83 @@
+{
+  "schema_version": 1,
+  "id": "qoder",
+  "name": "Qoder CN",
+  "short": "Qoder",
+  "bundle_id": "com.qoder.cn",
+  "color": "#2563eb",
+  "default_role": "架构与工程实现",
+  "default_dormant": true,
+  "tier_override": null,
+  "install_hint": "安装 Qoder CN 桌面端或 `qoderclicn` CLI",
+  "order": 70,
+  "specialty_ranks": {
+    "code": 6,
+    "code_review": 6,
+    "verify": 6,
+    "analysis": 6,
+    "research": 6,
+    "plan": 6,
+    "doc": 6,
+    "frontend": 6,
+    "ui": 6,
+    "design": 6,
+    "ideation": 6,
+    "draft": 6,
+    "general": 6
+  },
+  "discovery": {
+    "binary": "qoderclicn",
+    "fallback_paths": ["~/.local/bin/qoderclicn"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "stream"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "std-500", "label": "500 积分", "unit": "credits", "period": "month", "limit": 500.0},
+      {"id": "pro-1000", "label": "1000 积分", "unit": "credits", "period": "month", "limit": 1000.0, "default": true},
+      {"id": "max-3000", "label": "3000 积分", "unit": "credits", "period": "month", "limit": 3000.0}
+    ]
+  },
+  "usage": {
+    "source": "native",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": true
+    }
+  },
+  "models": {
+    "source": "static",
+    "default_model": "Auto",
+    "default_effort": "",
+    "efforts": ["low", "medium", "high", "max"],
+    "options": [
+      {"id": "Auto", "label": "Auto", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "Fast", "label": "Fast", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "GLM-5.3", "label": "GLM-5.3", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "GLM-5.4", "label": "GLM-5.4", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "Qwen4-Max", "label": "Qwen4-Max", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "MiniMax-M4", "label": "MiniMax-M4", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "DeepSeek-V4-Pro", "label": "DeepSeek-V4-Pro", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "Kimi-K3.1-Pro", "label": "Kimi-K3.1-Pro", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "Step-5", "label": "Step-5", "efforts": ["low", "medium", "high", "max"]}
+    ]
+  },
+  "invoke": {
+    "adapter": "builtin",
+    "stream_format": "stream-json",
+    "base_args": ["-p", "-o", "stream-json"],
+    "model_flag": "-m",
+    "effort_flag": "--reasoning-effort",
+    "cwd_flag": "-w",
+    "readonly_args": [],
+    "readonly_tools_args": ["--tools", "Read,Glob,Grep"],
+    "write_args": ["--permission-mode", "accept_edits"],
+    "prompt_mode": "after_double_dash",
+    "env_allowlist": []
+  }
+}

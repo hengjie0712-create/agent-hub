@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "id": "gemini",
+  "name": "Gemini CLI",
+  "short": "Gemini",
+  "bundle_id": "",
+  "color": "#4285f4",
+  "default_role": "超长上下文分析与检索",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "npm install -g @google/gemini-cli",
+  "order": 80,
+  "specialty_ranks": {
+    "research": 4,
+    "analysis": 4,
+    "doc": 4,
+    "general": 7
+  },
+  "discovery": {
+    "binary": "gemini",
+    "fallback_paths": ["~/.local/bin/gemini", "/opt/homebrew/bin/gemini", "/usr/local/bin/gemini"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "usage_declarative"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "free-50m", "label": "免费层 5000万/周", "unit": "tokens", "period": "week", "limit": 50000000},
+      {"id": "pro-3e", "label": "Pro 3亿/周", "unit": "tokens", "period": "week", "limit": 300000000, "default": true}
+    ]
+  },
+  "usage": {
+    "source": "declarative",
+    "format": "json",
+    "globs": ["~/.gemini/tmp/*/chats/*.json"],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": true,
+      "input_keys": ["input", "input_tokens", "promptTokenCount"],
+      "cached_keys": ["cached", "cached_tokens", "cachedContentTokenCount"],
+      "cache_write_keys": ["cache_write_tokens", "cache_creation_input_tokens"],
+      "output_keys": ["output", "output_tokens", "candidatesTokenCount"],
+      "reasoning_keys": ["thoughts", "reasoning_tokens", "thoughtsTokenCount"],
+      "timestamp_keys": ["timestamp", "updatedAt", "createdAt", "ts"]
+    }
+  },
+  "models": {
+    "source": "static",
+    "default_model": "gemini-2.5-pro",
+    "default_effort": "",
+    "efforts": ["low", "medium", "high"],
+    "options": [
+      {"id": "gemini-2.5-pro", "label": "gemini-2.5-pro", "efforts": ["low", "medium", "high"]},
+      {"id": "gemini-2.5-flash", "label": "gemini-2.5-flash", "efforts": ["low", "medium", "high"]}
+    ]
+  },
+  "invoke": {
+    "adapter": "declarative",
+    "stream_format": "text",
+    "base_args": ["-p", "{prompt}"],
+    "model_flag": "-m",
+    "effort_flag": null,
+    "cwd_flag": null,
+    "readonly_args": [],
+    "readonly_tools_args": [],
+    "write_args": ["--yolo"],
+    "prompt_mode": "template",
+    "env_allowlist": []
+  }
+}

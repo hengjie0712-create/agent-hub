@@ -1,0 +1,1099 @@
+"""Pooled, orphan-safe SQLite store for Agent Hub budgets, cooldowns, and runs."""
+
+from __future__ import annotations
+
+import json
+import os
+import sqlite3
+import threading
+import time
+import uuid
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+from typing import Any, Dict, List, Optional, Set, Tuple
+
+from . import AGENT_META, AGENT_ORDER, db_path, events, get_agent_meta, get_agent_order
+
+_INIT_LOCK = threading.Lock()
+_INITIALIZED_PATHS: Set[str] = set()
+_THREAD_LOCAL = threading.local()
+_RECOVER_REASON = "进程中断或超时已自动回收"
+_DEFAULT_STALE_MINUTES = 15
+_EVENTS_KEEP_ROWS = 500
+
+
+def utc_now() -> str:
+    return datetime.now(timezone.utc).isoformat(timespec="seconds").replace("+00:00", "Z")
+
+
+def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
+    if not raw:
+        return None
+    try:
+        dt = datetime.fromisoformat(str(raw).replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.astimezone(timezone.utc)
+    except Exception:
+        return None
+
+
+def _is_pid_alive(pid: Optional[int]) -> bool:
+    if pid is None:
+        return True
+    try:
+        pid_int = int(pid)
+    except Exception:
+        return False
+    if pid_int <= 0:
+        return False
+    try:
+        os.kill(pid_int, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _resolve_target(path: Optional[Path] = None) -> Tuple[Path, str]:
+    target = Path(path).expanduser() if path else db_path()
+    key = str(target.resolve()) if target.exists() else str(target.absolute())
+    return target, key
+
+
+def _get_conn(path: Optional[Path] = None) -> sqlite3.Connection:
+    target, key = _resolve_target(path)
+    conns: Dict[str, sqlite3.Connection] = getattr(_THREAD_LOCAL, "conns", None)
+    if conns is None:
+        conns = {}
+        _THREAD_LOCAL.conns = conns
+
+    conn = conns.get(key)
+    if conn is not None:
+        if not target.exists():
+            try:
+                conn.close()
+            except Exception:
+                pass
+            conns.pop(key, None)
+            _INITIALIZED_PATHS.discard(key)
+        else:
+            return conn
+
+    target.parent.mkdir(parents=True, exist_ok=True)
+    conn = sqlite3.connect(str(target), timeout=15.0, check_same_thread=False)
+    conn.row_factory = sqlite3.Row
+    conn.execute("PRAGMA journal_mode=WAL;")
+    conn.execute("PRAGMA busy_timeout=15000;")
+    conn.execute("PRAGMA foreign_keys=ON;")
+    conns[key] = conn
+    return conn
+
+
+def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: str) -> bool:
+    cols = {row["name"] for row in conn.execute(f"PRAGMA table_info({table})").fetchall()}
+    if column not in cols:
+        conn.execute(f"ALTER TABLE {table} ADD COLUMN {column} {col_def}")
+        return True
+    return False
+
+
+def reconcile_stale_runs(db: Optional[Path] = None, stale_minutes: int = _DEFAULT_STALE_MINUTES) -> int:
+    """Marks orphaned queued/running runs as failed without ever killing live long-running owners or paused runs."""
+    conn = _get_conn(db)
+    rows = conn.execute(
+        "SELECT id, owner_pid, updated_at, synthesis_text, status FROM runs WHERE status IN ('queued', 'running')"
+    ).fetchall()
+    if not rows:
+        return 0
+
+    cutoff = datetime.now(timezone.utc) - timedelta(minutes=max(1, int(stale_minutes)))
+    now = utc_now()
+    recovered = 0
+    for row in rows:
+        pid = row["owner_pid"]
+        # Never kill a run whose owner process is still alive (supports multi-hour single-agent runs).
+        if pid is not None and _is_pid_alive(pid):
+            continue
+        upd = _parse_iso_utc(row["updated_at"])
+        pid_dead = pid is not None and not _is_pid_alive(pid)
+        is_stale = pid is None and upd is not None and upd < cutoff
+        if not pid_dead and not is_stale:
+            continue
+
+        rid = row["id"]
+        synth = row["synthesis_text"] or ""
+        if not synth.strip():
+            conn.execute(
+                "UPDATE runs SET status = 'failed', synthesis_text = ?, updated_at = ?, finished_at = ? WHERE id = ?",
+                (_RECOVER_REASON, now, now, rid),
+            )
+        else:
+            conn.execute(
+                "UPDATE runs SET status = 'failed', updated_at = ?, finished_at = ? WHERE id = ?",
+                (now, now, rid),
+            )
+        conn.execute(
+            """
+            UPDATE run_steps
+            SET status = 'failed',
+                error_text = CASE WHEN trim(error_text) = '' THEN ? ELSE error_text END,
+                finished_at = COALESCE(finished_at, ?),
+                last_activity_at = COALESCE(last_activity_at, ?)
+            WHERE run_id = ? AND status IN ('queued', 'running')
+            """,
+            (_RECOVER_REASON, now, now, rid),
+        )
+        recovered += 1
+
+    if recovered:
+        conn.commit()
+    return recovered
+
+
+def init_db(path: Optional[Path] = None) -> Path:
+    target, key = _resolve_target(path)
+    with _INIT_LOCK:
+        conn = _get_conn(target)
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS projects (
+                id TEXT PRIMARY KEY,
+                name TEXT NOT NULL,
+                path TEXT NOT NULL UNIQUE,
+                description TEXT NOT NULL DEFAULT '',
+                preferred_agents TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'active',
+                pinned INTEGER NOT NULL DEFAULT 1,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS budgets (
+                agent_id TEXT PRIMARY KEY,
+                daily_token_limit INTEGER NOT NULL DEFAULT 0,
+                weekly_token_limit INTEGER NOT NULL DEFAULT 0,
+                monthly_credit_limit REAL NOT NULL DEFAULT 0,
+                cooldown_until TEXT,
+                cooldown_reason TEXT,
+                default_model TEXT NOT NULL DEFAULT '',
+                role_hint TEXT NOT NULL DEFAULT '',
+                enabled INTEGER NOT NULL DEFAULT 1,
+                dormant INTEGER NOT NULL DEFAULT 0,
+                quota_preset TEXT NOT NULL DEFAULT '',
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS runs (
+                id TEXT PRIMARY KEY,
+                kind TEXT NOT NULL,
+                title TEXT NOT NULL,
+                prompt TEXT NOT NULL,
+                project_id TEXT,
+                project_path TEXT,
+                mode TEXT NOT NULL DEFAULT 'readonly',
+                rounds_planned INTEGER NOT NULL DEFAULT 1,
+                status TEXT NOT NULL DEFAULT 'queued',
+                agents_json TEXT NOT NULL DEFAULT '[]',
+                roles_json TEXT NOT NULL DEFAULT '{}',
+                synthesizer TEXT NOT NULL DEFAULT 'auto',
+                synthesis_text TEXT NOT NULL DEFAULT '',
+                owner_pid INTEGER,
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS run_steps (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL REFERENCES runs(id) ON DELETE CASCADE,
+                round_num INTEGER NOT NULL,
+                round_label TEXT NOT NULL DEFAULT '',
+                agent_id TEXT NOT NULL,
+                role_label TEXT NOT NULL DEFAULT '',
+                model TEXT NOT NULL DEFAULT '',
+                worktree_path TEXT,
+                command_preview TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'queued',
+                exit_code INTEGER,
+                output_text TEXT NOT NULL DEFAULT '',
+                error_text TEXT NOT NULL DEFAULT '',
+                diff_summary TEXT NOT NULL DEFAULT '',
+                duration_ms INTEGER NOT NULL DEFAULT 0,
+                started_at TEXT,
+                last_activity_at TEXT,
+                finished_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS worktrees (
+                id TEXT PRIMARY KEY,
+                run_id TEXT NOT NULL,
+                agent_id TEXT NOT NULL,
+                project_path TEXT NOT NULL,
+                worktree_path TEXT NOT NULL,
+                branch_name TEXT NOT NULL,
+                base_branch TEXT NOT NULL DEFAULT 'HEAD',
+                base_commit TEXT NOT NULL DEFAULT '',
+                status TEXT NOT NULL DEFAULT 'active',
+                diff_stat TEXT NOT NULL DEFAULT '',
+                created_at TEXT NOT NULL,
+                merged_at TEXT,
+                cleaned_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS events (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                origin_pid INTEGER NOT NULL DEFAULT 0,
+                event_type TEXT NOT NULL,
+                payload_json TEXT NOT NULL,
+                created_at REAL NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_runs_created ON runs(created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_runs_status ON runs(status);
+            CREATE INDEX IF NOT EXISTS idx_runs_project ON runs(project_path);
+            CREATE INDEX IF NOT EXISTS idx_steps_run ON run_steps(run_id, round_num, agent_id);
+            CREATE INDEX IF NOT EXISTS idx_steps_status ON run_steps(status, agent_id);
+            CREATE INDEX IF NOT EXISTS idx_worktrees_run ON worktrees(run_id, agent_id);
+            CREATE INDEX IF NOT EXISTS idx_worktrees_status ON worktrees(status);
+            """
+        )
+        # Idempotent schema migrations for pre-v0.4 / pre-v0.5 / pre-v0.7 databases
+        _ensure_column(conn, "runs", "owner_pid", "INTEGER")
+        _ensure_column(conn, "runs", "execution_profile", "TEXT NOT NULL DEFAULT 'standard'")
+        _ensure_column(conn, "runs", "loop_config_json", "TEXT NOT NULL DEFAULT '{}'")
+        _ensure_column(conn, "runs", "control_state", "TEXT NOT NULL DEFAULT 'running'")
+        _ensure_column(conn, "runs", "pause_reason", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "runs", "steering_queue_json", "TEXT NOT NULL DEFAULT '[]'")
+        _ensure_column(conn, "run_steps", "last_activity_at", "TEXT")
+        dormant_added = _ensure_column(conn, "budgets", "dormant", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "budgets", "quota_preset", "TEXT NOT NULL DEFAULT ''")
+
+        now = utc_now()
+        if dormant_added:
+            conn.execute(
+                "UPDATE budgets SET dormant = 1, updated_at = ? WHERE agent_id = 'qoder'",
+                (now,),
+            )
+        meta_map = get_agent_meta()
+        for agent_id in get_agent_order():
+            meta = meta_map[agent_id]
+            default_dormant = 1 if meta.get("default_dormant", False) else 0
+            conn.execute(
+                """
+                INSERT OR IGNORE INTO budgets (
+                    agent_id, daily_token_limit, weekly_token_limit, monthly_credit_limit,
+                    cooldown_until, cooldown_reason, default_model, role_hint,
+                    enabled, dormant, quota_preset, updated_at
+                ) VALUES (?, 0, 0, 0, NULL, NULL, '', ?, 1, ?, '', ?)
+                """,
+                (agent_id, meta["default_role"], default_dormant, now),
+            )
+        conn.commit()
+        _INITIALIZED_PATHS.add(key)
+
+    reconcile_stale_runs(target)
+    return target
+
+
+def _ensure_db(path: Optional[Path] = None) -> sqlite3.Connection:
+    target, key = _resolve_target(path)
+    if key not in _INITIALIZED_PATHS or not target.exists():
+        init_db(target)
+    return _get_conn(target)
+
+
+# ---------------------------------------------------------------------------
+# Budgets & Cooldowns
+# ---------------------------------------------------------------------------
+
+def _row_to_budget(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    return {
+        "agent_id": row["agent_id"],
+        "daily_token_limit": int(row["daily_token_limit"] or 0),
+        "weekly_token_limit": int(row["weekly_token_limit"] or 0),
+        "monthly_credit_limit": float(row["monthly_credit_limit"] or 0.0),
+        "cooldown_until": row["cooldown_until"],
+        "cooldown_reason": row["cooldown_reason"] or "",
+        "default_model": row["default_model"] or "",
+        "role_hint": row["role_hint"] or AGENT_META.get(row["agent_id"], {}).get("default_role", ""),
+        "enabled": bool(row["enabled"]),
+        "dormant": bool(row["dormant"]) if "dormant" in keys else False,
+        "quota_preset": (row["quota_preset"] or "") if "quota_preset" in keys else "",
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_budgets(path: Optional[Path] = None) -> Dict[str, Dict[str, Any]]:
+    conn = _ensure_db(path)
+    rows = conn.execute("SELECT * FROM budgets").fetchall()
+    return {row["agent_id"]: _row_to_budget(row) for row in rows}
+
+
+def update_budget(
+    agent_id: str,
+    *,
+    daily_token_limit: Optional[int] = None,
+    weekly_token_limit: Optional[int] = None,
+    monthly_credit_limit: Optional[float] = None,
+    default_model: Optional[str] = None,
+    role_hint: Optional[str] = None,
+    enabled: Optional[bool] = None,
+    dormant: Optional[bool] = None,
+    quota_preset: Optional[str] = None,
+    db: Optional[Path] = None,
+) -> Dict[str, Any]:
+    conn = _ensure_db(db)
+    existing = conn.execute("SELECT * FROM budgets WHERE agent_id = ?", (agent_id,)).fetchone()
+    now = utc_now()
+    if not existing:
+        meta = get_agent_meta().get(agent_id, {})
+        default_dormant = (1 if meta.get("default_dormant", False) else 0) if dormant is None else (1 if dormant else 0)
+        conn.execute(
+            """
+            INSERT INTO budgets (
+                agent_id, daily_token_limit, weekly_token_limit, monthly_credit_limit,
+                default_model, role_hint, enabled, dormant, quota_preset, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+            """,
+            (
+                agent_id,
+                max(0, int(daily_token_limit or 0)),
+                max(0, int(weekly_token_limit or 0)),
+                max(0.0, float(monthly_credit_limit or 0.0)),
+                (default_model or "").strip(),
+                (role_hint or meta.get("default_role", "")).strip(),
+                1 if (True if enabled is None else enabled) else 0,
+                default_dormant,
+                (quota_preset or "").strip(),
+                now,
+            ),
+        )
+    else:
+        updates: List[str] = ["updated_at = ?"]
+        params: List[Any] = [now]
+        if daily_token_limit is not None:
+            updates.append("daily_token_limit = ?")
+            params.append(max(0, int(daily_token_limit)))
+        if weekly_token_limit is not None:
+            updates.append("weekly_token_limit = ?")
+            params.append(max(0, int(weekly_token_limit)))
+        if monthly_credit_limit is not None:
+            updates.append("monthly_credit_limit = ?")
+            params.append(max(0.0, float(monthly_credit_limit)))
+        if default_model is not None:
+            updates.append("default_model = ?")
+            params.append(default_model.strip())
+        if role_hint is not None:
+            updates.append("role_hint = ?")
+            params.append(role_hint.strip())
+        if enabled is not None:
+            updates.append("enabled = ?")
+            params.append(1 if enabled else 0)
+        if dormant is not None:
+            updates.append("dormant = ?")
+            params.append(1 if dormant else 0)
+        if quota_preset is not None:
+            updates.append("quota_preset = ?")
+            params.append(quota_preset.strip())
+        params.append(agent_id)
+        conn.execute(f"UPDATE budgets SET {', '.join(updates)} WHERE agent_id = ?", params)
+    conn.commit()
+    row = conn.execute("SELECT * FROM budgets WHERE agent_id = ?", (agent_id,)).fetchone()
+    result = _row_to_budget(row)
+    events.publish("budget_update", result)
+    return result
+
+
+def set_cooldown(agent_id: str, until_iso: str, reason: str, db: Optional[Path] = None) -> None:
+    conn = _ensure_db(db)
+    now = utc_now()
+    short_reason = reason[:400]
+    conn.execute(
+        "UPDATE budgets SET cooldown_until = ?, cooldown_reason = ?, updated_at = ? WHERE agent_id = ?",
+        (until_iso, short_reason, now, agent_id),
+    )
+    conn.commit()
+    events.publish(
+        "budget_update",
+        {
+            "agent_id": agent_id,
+            "cooldown_until": until_iso,
+            "cooldown_reason": short_reason,
+            "cooldown_active": True,
+            "updated_at": now,
+        },
+    )
+
+
+def clear_cooldown(agent_id: str, db: Optional[Path] = None) -> None:
+    conn = _ensure_db(db)
+    now = utc_now()
+    conn.execute(
+        "UPDATE budgets SET cooldown_until = NULL, cooldown_reason = NULL, updated_at = ? WHERE agent_id = ?",
+        (now, agent_id),
+    )
+    conn.commit()
+    events.publish(
+        "budget_update",
+        {
+            "agent_id": agent_id,
+            "cooldown_until": None,
+            "cooldown_reason": "",
+            "cooldown_active": False,
+            "updated_at": now,
+        },
+    )
+
+
+# ---------------------------------------------------------------------------
+# Runs & Steps
+# ---------------------------------------------------------------------------
+
+def _row_to_step(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "round_num": int(row["round_num"]),
+        "round_label": row["round_label"] or f"Round {row['round_num']}",
+        "agent_id": row["agent_id"],
+        "role_label": row["role_label"] or "",
+        "model": row["model"] or "",
+        "worktree_path": row["worktree_path"],
+        "command_preview": row["command_preview"] or "",
+        "status": row["status"],
+        "exit_code": row["exit_code"],
+        "output_text": row["output_text"] or "",
+        "error_text": row["error_text"] or "",
+        "diff_summary": row["diff_summary"] or "",
+        "duration_ms": int(row["duration_ms"] or 0),
+        "started_at": row["started_at"],
+        "last_activity_at": row["last_activity_at"] if "last_activity_at" in keys else None,
+        "finished_at": row["finished_at"],
+    }
+
+
+def _row_to_run(row: sqlite3.Row, include_steps: bool = False, conn: Optional[sqlite3.Connection] = None) -> Dict[str, Any]:
+    keys = row.keys()
+    try:
+        agents = json.loads(row["agents_json"] or "[]")
+    except Exception:
+        agents = []
+    try:
+        roles = json.loads(row["roles_json"] or "{}")
+    except Exception:
+        roles = {}
+    try:
+        loop_cfg = json.loads(row["loop_config_json"] or "{}") if "loop_config_json" in keys else {}
+        if not isinstance(loop_cfg, dict):
+            loop_cfg = {}
+    except Exception:
+        loop_cfg = {}
+    try:
+        steering = json.loads(row["steering_queue_json"] or "[]") if "steering_queue_json" in keys else []
+        if not isinstance(steering, list):
+            steering = []
+    except Exception:
+        steering = []
+    out: Dict[str, Any] = {
+        "id": row["id"],
+        "kind": row["kind"],
+        "title": row["title"],
+        "prompt": row["prompt"],
+        "project_id": row["project_id"],
+        "project_path": row["project_path"],
+        "mode": row["mode"],
+        "rounds_planned": int(row["rounds_planned"] or 1),
+        "status": row["status"],
+        "agents": agents,
+        "roles": roles,
+        "synthesizer": row["synthesizer"] or "auto",
+        "synthesis_text": row["synthesis_text"] or "",
+        "owner_pid": row["owner_pid"] if "owner_pid" in keys else None,
+        "execution_profile": (row["execution_profile"] or "standard") if "execution_profile" in keys else "standard",
+        "loop_config": loop_cfg,
+        "control_state": (row["control_state"] or "running") if "control_state" in keys else "running",
+        "pause_reason": (row["pause_reason"] or "") if "pause_reason" in keys else "",
+        "steering_queue": steering,
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+        "finished_at": row["finished_at"],
+    }
+    if include_steps and conn is not None:
+        srows = conn.execute(
+            "SELECT * FROM run_steps WHERE run_id = ? ORDER BY round_num ASC, rowid ASC",
+            (row["id"],),
+        ).fetchall()
+        out["steps"] = [_row_to_step(s) for s in srows]
+    return out
+
+
+def create_run(
+    *,
+    kind: str,
+    title: str,
+    prompt: str,
+    agents: List[str],
+    project_id: Optional[str] = None,
+    project_path: Optional[str] = None,
+    mode: str = "readonly",
+    rounds_planned: int = 1,
+    roles: Optional[Dict[str, str]] = None,
+    synthesizer: str = "auto",
+    status: str = "queued",
+    run_id: Optional[str] = None,
+    owner_pid: Optional[int] = None,
+    execution_profile: str = "standard",
+    loop_config: Optional[Dict[str, Any]] = None,
+    control_state: str = "running",
+    pause_reason: str = "",
+    db: Optional[Path] = None,
+) -> Dict[str, Any]:
+    rid = run_id or f"run_{uuid.uuid4().hex[:10]}"
+    now = utc_now()
+    pid = os.getpid() if owner_pid is None else owner_pid
+    prof = execution_profile if execution_profile in ("standard", "long", "loop") else "standard"
+    ctrl = control_state if control_state in ("running", "pausing", "paused", "stopped") else "running"
+    conn = _ensure_db(db)
+    conn.execute(
+        """
+        INSERT INTO runs (
+            id, kind, title, prompt, project_id, project_path, mode, rounds_planned,
+            status, agents_json, roles_json, synthesizer, synthesis_text, owner_pid,
+            execution_profile, loop_config_json, control_state, pause_reason, steering_queue_json,
+            created_at, updated_at, finished_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '[]', ?, ?, NULL)
+        """,
+        (
+            rid,
+            kind,
+            title.strip() or "未命名任务",
+            prompt,
+            project_id,
+            str(Path(project_path).expanduser().resolve()) if project_path else None,
+            mode,
+            int(rounds_planned),
+            status,
+            json.dumps(agents, ensure_ascii=False),
+            json.dumps(roles or {}, ensure_ascii=False),
+            synthesizer,
+            pid,
+            prof,
+            json.dumps(loop_config or {}, ensure_ascii=False),
+            ctrl,
+            pause_reason or "",
+            now,
+            now,
+        ),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM runs WHERE id = ?", (rid,)).fetchone()
+    return _row_to_run(row, include_steps=True, conn=conn)
+
+
+def update_run(run_id: str, db: Optional[Path] = None, **fields: Any) -> Optional[Dict[str, Any]]:
+    allowed = {
+        "status",
+        "synthesis_text",
+        "finished_at",
+        "rounds_planned",
+        "synthesizer",
+        "title",
+        "agents_json",
+        "roles_json",
+        "owner_pid",
+        "execution_profile",
+        "loop_config_json",
+        "control_state",
+        "pause_reason",
+        "steering_queue_json",
+    }
+    updates = ["updated_at = ?"]
+    params: List[Any] = [utc_now()]
+    for key, val in fields.items():
+        if key not in allowed:
+            continue
+        updates.append(f"{key} = ?")
+        params.append(val)
+    params.append(run_id)
+    conn = _ensure_db(db)
+    conn.execute(f"UPDATE runs SET {', '.join(updates)} WHERE id = ?", params)
+    conn.commit()
+    row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    return _row_to_run(row, include_steps=True, conn=conn) if row else None
+
+
+def touch_run_heartbeat(run_id: str, db: Optional[Path] = None) -> None:
+    """Lightweight heartbeat keeping runs.updated_at fresh during quiet long-running steps."""
+    conn = _ensure_db(db)
+    conn.execute("UPDATE runs SET updated_at = ? WHERE id = ?", (utc_now(), run_id))
+    conn.commit()
+
+
+def enqueue_steering(run_id: str, instruction: str, db: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    """Appends a mid-flight user steering instruction to a run's queue."""
+    clean = (instruction or "").strip()
+    if not clean:
+        return get_run(run_id, db=db)
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT steering_queue_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        return None
+    try:
+        items = json.loads(row["steering_queue_json"] or "[]")
+        if not isinstance(items, list):
+            items = []
+    except Exception:
+        items = []
+    items.append({"text": clean, "created_at": utc_now()})
+    updated = update_run(run_id, db=db, steering_queue_json=json.dumps(items, ensure_ascii=False))
+    if updated:
+        events.publish(
+            "run_update",
+            {
+                "run_id": updated["id"],
+                "status": updated["status"],
+                "control_state": updated["control_state"],
+                "steering_count": len(items),
+                "updated_at": updated["updated_at"],
+            },
+        )
+    return updated
+
+
+def consume_steering(run_id: str, db: Optional[Path] = None) -> List[str]:
+    """Atomically reads and clears queued steering instructions for the next round."""
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT steering_queue_json FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        return []
+    try:
+        items = json.loads(row["steering_queue_json"] or "[]")
+        if not isinstance(items, list) or not items:
+            return []
+    except Exception:
+        return []
+    texts = [str(it.get("text") if isinstance(it, dict) else it).strip() for it in items]
+    texts = [t for t in texts if t]
+    conn.execute(
+        "UPDATE runs SET steering_queue_json = '[]', updated_at = ? WHERE id = ?",
+        (utc_now(), run_id),
+    )
+    conn.commit()
+    return texts
+
+
+def get_run(run_id: str, db: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
+    if not row:
+        return None
+    return _row_to_run(row, include_steps=True, conn=conn)
+
+
+def list_runs(
+    limit: int = 30,
+    project_path: Optional[str] = None,
+    kind: Optional[str] = None,
+    db: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    clauses: List[str] = []
+    params: List[Any] = []
+    if project_path:
+        norm = str(Path(project_path).expanduser().resolve())
+        clauses.append("r.project_path = ?")
+        params.append(norm)
+    if kind:
+        clauses.append("r.kind = ?")
+        params.append(kind)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 200)))
+
+    rows = conn.execute(
+        f"""
+        SELECT r.*,
+               COALESCE(st.total, 0) AS st_total,
+               COALESCE(st.running, 0) AS st_running,
+               COALESCE(st.succeeded, 0) AS st_succeeded,
+               COALESCE(st.failed, 0) AS st_failed,
+               COALESCE(st.max_round, 0) AS st_max_round
+        FROM runs r
+        LEFT JOIN (
+            SELECT run_id,
+                   COUNT(*) AS total,
+                   SUM(CASE WHEN status IN ('queued','running') THEN 1 ELSE 0 END) AS running,
+                   SUM(CASE WHEN status = 'succeeded' THEN 1 ELSE 0 END) AS succeeded,
+                   SUM(CASE WHEN status = 'failed' THEN 1 ELSE 0 END) AS failed,
+                   MAX(round_num) AS max_round
+            FROM run_steps
+            GROUP BY run_id
+        ) st ON st.run_id = r.id
+        {where}
+        ORDER BY r.created_at DESC
+        LIMIT ?
+        """,
+        params,
+    ).fetchall()
+
+    results: List[Dict[str, Any]] = []
+    for row in rows:
+        item = _row_to_run(row, include_steps=False)
+        item["step_summary"] = {
+            "total": int(row["st_total"] or 0),
+            "running": int(row["st_running"] or 0),
+            "succeeded": int(row["st_succeeded"] or 0),
+            "failed": int(row["st_failed"] or 0),
+            "max_round": int(row["st_max_round"] or 0),
+        }
+        results.append(item)
+    return results
+
+
+def active_step_counts(db: Optional[Path] = None) -> Dict[str, int]:
+    conn = _ensure_db(db)
+    rows = conn.execute(
+        """
+        SELECT agent_id, COUNT(*) AS cnt
+        FROM run_steps
+        WHERE status IN ('queued', 'running')
+        GROUP BY agent_id
+        """
+    ).fetchall()
+    return {row["agent_id"]: int(row["cnt"] or 0) for row in rows}
+
+
+def create_step(
+    *,
+    run_id: str,
+    round_num: int,
+    round_label: str,
+    agent_id: str,
+    role_label: str = "",
+    model: str = "",
+    worktree_path: Optional[str] = None,
+    command_preview: str = "",
+    status: str = "queued",
+    db: Optional[Path] = None,
+) -> Dict[str, Any]:
+    sid = f"step_{uuid.uuid4().hex[:10]}"
+    now = utc_now()
+    conn = _ensure_db(db)
+    conn.execute(
+        """
+        INSERT INTO run_steps (
+            id, run_id, round_num, round_label, agent_id, role_label, model,
+            worktree_path, command_preview, status, output_text, error_text,
+            diff_summary, duration_ms, last_activity_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', '', '', 0, ?)
+        """,
+        (sid, run_id, round_num, round_label, agent_id, role_label, model, worktree_path, command_preview, status, now),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM run_steps WHERE id = ?", (sid,)).fetchone()
+    return _row_to_step(row)
+
+
+def update_step(step_id: str, db: Optional[Path] = None, **fields: Any) -> Optional[Dict[str, Any]]:
+    allowed = {
+        "status",
+        "exit_code",
+        "output_text",
+        "error_text",
+        "diff_summary",
+        "duration_ms",
+        "started_at",
+        "last_activity_at",
+        "finished_at",
+        "command_preview",
+        "worktree_path",
+        "model",
+    }
+    updates: List[str] = []
+    params: List[Any] = []
+    for key, val in fields.items():
+        if key not in allowed:
+            continue
+        updates.append(f"{key} = ?")
+        params.append(val)
+    if not updates:
+        return None
+    params.append(step_id)
+    conn = _ensure_db(db)
+    conn.execute(f"UPDATE run_steps SET {', '.join(updates)} WHERE id = ?", params)
+    conn.commit()
+    row = conn.execute("SELECT * FROM run_steps WHERE id = ?", (step_id,)).fetchone()
+    return _row_to_step(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Worktrees
+# ---------------------------------------------------------------------------
+
+def _row_to_worktree(row: sqlite3.Row) -> Dict[str, Any]:
+    return {
+        "id": row["id"],
+        "run_id": row["run_id"],
+        "agent_id": row["agent_id"],
+        "project_path": row["project_path"],
+        "worktree_path": row["worktree_path"],
+        "branch_name": row["branch_name"],
+        "base_branch": row["base_branch"] or "HEAD",
+        "base_commit": row["base_commit"] or "",
+        "status": row["status"],
+        "diff_stat": row["diff_stat"] or "",
+        "created_at": row["created_at"],
+        "merged_at": row["merged_at"],
+        "cleaned_at": row["cleaned_at"],
+    }
+
+
+def create_worktree_record(
+    *,
+    run_id: str,
+    agent_id: str,
+    project_path: str,
+    worktree_path: str,
+    branch_name: str,
+    base_branch: str = "HEAD",
+    base_commit: str = "",
+    status: str = "active",
+    wt_id: Optional[str] = None,
+    db: Optional[Path] = None,
+) -> Dict[str, Any]:
+    wid = wt_id or f"wt_{uuid.uuid4().hex[:10]}"
+    now = utc_now()
+    conn = _ensure_db(db)
+    conn.execute(
+        """
+        INSERT INTO worktrees (
+            id, run_id, agent_id, project_path, worktree_path, branch_name,
+            base_branch, base_commit, status, diff_stat, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?)
+        """,
+        (wid, run_id, agent_id, project_path, worktree_path, branch_name, base_branch, base_commit, status, now),
+    )
+    conn.commit()
+    row = conn.execute("SELECT * FROM worktrees WHERE id = ?", (wid,)).fetchone()
+    return _row_to_worktree(row)
+
+
+def get_worktree(wt_id: str, db: Optional[Path] = None) -> Optional[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT * FROM worktrees WHERE id = ?", (wt_id,)).fetchone()
+    return _row_to_worktree(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Cross-process Events Bus
+# ---------------------------------------------------------------------------
+
+def append_event(
+    event_type: str,
+    payload: Dict[str, Any],
+    *,
+    origin_pid: Optional[int] = None,
+    created_at: Optional[float] = None,
+    db: Optional[Path] = None,
+) -> int:
+    conn = _ensure_db(db)
+    pid = os.getpid() if origin_pid is None else int(origin_pid)
+    ts = float(time.time() if created_at is None else created_at)
+    cur = conn.execute(
+        "INSERT INTO events (origin_pid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+        (pid, str(event_type or "message"), json.dumps(payload or {}, ensure_ascii=False), ts),
+    )
+    seq = int(cur.lastrowid or 0)
+    if seq > _EVENTS_KEEP_ROWS and (seq % 50 == 0):
+        conn.execute("DELETE FROM events WHERE seq < ?", (seq - _EVENTS_KEEP_ROWS,))
+    conn.commit()
+    return seq
+
+
+def latest_event_seq(db: Optional[Path] = None) -> int:
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM events").fetchone()
+    return int(row["m"] or 0) if row else 0
+
+
+def read_events_since(
+    after_seq: int,
+    *,
+    limit: int = 100,
+    exclude_pid: Optional[int] = None,
+    db: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    safe_lim = max(1, min(int(limit), 500))
+    if exclude_pid is not None:
+        rows = conn.execute(
+            """
+            SELECT seq, origin_pid, event_type, payload_json, created_at
+            FROM events
+            WHERE seq > ? AND origin_pid != ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (int(after_seq), int(exclude_pid), safe_lim),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT seq, origin_pid, event_type, payload_json, created_at
+            FROM events
+            WHERE seq > ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (int(after_seq), safe_lim),
+        ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            data = json.loads(r["payload_json"] or "{}")
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        out.append({
+            "seq": int(r["seq"]),
+            "origin_pid": int(r["origin_pid"]),
+            "event": str(r["event_type"]),
+            "data": data,
+            "ts": float(r["created_at"]),
+        })
+    return out
+
+
+def list_worktrees(
+    *,
+    run_id: Optional[str] = None,
+    project_path: Optional[str] = None,
+    status: Optional[str] = None,
+    limit: int = 100,
+    db: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    clauses: List[str] = []
+    params: List[Any] = []
+    if run_id:
+        clauses.append("run_id = ?")
+        params.append(run_id)
+    if project_path:
+        clauses.append("project_path = ?")
+        params.append(str(Path(project_path).expanduser().resolve()))
+    if status:
+        clauses.append("status = ?")
+        params.append(status)
+    where = f"WHERE {' AND '.join(clauses)}" if clauses else ""
+    params.append(max(1, min(int(limit), 500)))
+    rows = conn.execute(
+        f"SELECT * FROM worktrees {where} ORDER BY created_at DESC LIMIT ?",
+        params,
+    ).fetchall()
+    return [_row_to_worktree(r) for r in rows]
+
+
+def update_worktree(wt_id: str, db: Optional[Path] = None, **fields: Any) -> Optional[Dict[str, Any]]:
+    allowed = {"status", "diff_stat", "merged_at", "cleaned_at"}
+    updates: List[str] = []
+    params: List[Any] = []
+    for key, val in fields.items():
+        if key not in allowed:
+            continue
+        updates.append(f"{key} = ?")
+        params.append(val)
+    if not updates:
+        return get_worktree(wt_id, db=db)
+    params.append(wt_id)
+    conn = _ensure_db(db)
+    conn.execute(f"UPDATE worktrees SET {', '.join(updates)} WHERE id = ?", params)
+    conn.commit()
+    row = conn.execute("SELECT * FROM worktrees WHERE id = ?", (wt_id,)).fetchone()
+    return _row_to_worktree(row) if row else None
+
+
+# ---------------------------------------------------------------------------
+# Cross-process Events Bus
+# ---------------------------------------------------------------------------
+
+def append_event(
+    event_type: str,
+    payload: Dict[str, Any],
+    *,
+    origin_pid: Optional[int] = None,
+    created_at: Optional[float] = None,
+    db: Optional[Path] = None,
+) -> int:
+    conn = _ensure_db(db)
+    pid = os.getpid() if origin_pid is None else int(origin_pid)
+    ts = float(time.time() if created_at is None else created_at)
+    cur = conn.execute(
+        "INSERT INTO events (origin_pid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+        (pid, str(event_type or "message"), json.dumps(payload or {}, ensure_ascii=False), ts),
+    )
+    seq = int(cur.lastrowid or 0)
+    if seq > _EVENTS_KEEP_ROWS and (seq % 50 == 0):
+        conn.execute("DELETE FROM events WHERE seq < ?", (seq - _EVENTS_KEEP_ROWS,))
+    conn.commit()
+    return seq
+
+
+def latest_event_seq(db: Optional[Path] = None) -> int:
+    conn = _ensure_db(db)
+    row = conn.execute("SELECT COALESCE(MAX(seq), 0) AS m FROM events").fetchone()
+    return int(row["m"] or 0) if row else 0
+
+
+def read_events_since(
+    after_seq: int,
+    *,
+    limit: int = 100,
+    exclude_pid: Optional[int] = None,
+    db: Optional[Path] = None,
+) -> List[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    safe_lim = max(1, min(int(limit), 500))
+    if exclude_pid is not None:
+        rows = conn.execute(
+            """
+            SELECT seq, origin_pid, event_type, payload_json, created_at
+            FROM events
+            WHERE seq > ? AND origin_pid != ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (int(after_seq), int(exclude_pid), safe_lim),
+        ).fetchall()
+    else:
+        rows = conn.execute(
+            """
+            SELECT seq, origin_pid, event_type, payload_json, created_at
+            FROM events
+            WHERE seq > ?
+            ORDER BY seq ASC
+            LIMIT ?
+            """,
+            (int(after_seq), safe_lim),
+        ).fetchall()
+    out: List[Dict[str, Any]] = []
+    for r in rows:
+        try:
+            data = json.loads(r["payload_json"] or "{}")
+            if not isinstance(data, dict):
+                data = {}
+        except Exception:
+            data = {}
+        out.append({
+            "seq": int(r["seq"]),
+            "origin_pid": int(r["origin_pid"]),
+            "event": str(r["event_type"]),
+            "data": data,
+            "ts": float(r["created_at"]),
+        })
+    return out

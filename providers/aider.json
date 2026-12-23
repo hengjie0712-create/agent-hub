@@ -1,0 +1,73 @@
+{
+  "schema_version": 1,
+  "id": "aider",
+  "name": "Aider",
+  "short": "Aider",
+  "bundle_id": "",
+  "color": "#14b8a6",
+  "default_role": "轻量结对编程与精确补丁",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "pip install aider-chat",
+  "order": 90,
+  "specialty_ranks": {
+    "code": 7,
+    "general": 8
+  },
+  "discovery": {
+    "binary": "aider",
+    "fallback_paths": ["~/.local/bin/aider", "/opt/homebrew/bin/aider", "/usr/local/bin/aider"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "usage_declarative"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "std-50m", "label": "标准 5000万/周", "unit": "tokens", "period": "week", "limit": 50000000, "default": true},
+      {"id": "pro-2e", "label": "Pro 2亿/周", "unit": "tokens", "period": "week", "limit": 200000000}
+    ]
+  },
+  "usage": {
+    "source": "declarative",
+    "format": "jsonl",
+    "globs": ["~/.aider.analytics.jsonl"],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": true,
+      "input_keys": ["input_tokens", "prompt_tokens", "sent_tokens"],
+      "cached_keys": ["cached_tokens", "cache_read_input_tokens"],
+      "cache_write_keys": ["cache_write_tokens", "cache_creation_input_tokens"],
+      "output_keys": ["output_tokens", "completion_tokens", "received_tokens"],
+      "reasoning_keys": ["reasoning_tokens"],
+      "cost_keys": ["cost", "cost_usd", "total_cost"],
+      "timestamp_keys": ["time", "timestamp", "ts"]
+    }
+  },
+  "models": {
+    "source": "static",
+    "default_model": "sonnet",
+    "default_effort": "",
+    "efforts": ["low", "medium", "high"],
+    "options": [
+      {"id": "sonnet", "label": "sonnet", "efforts": ["low", "medium", "high"]},
+      {"id": "gpt-4o", "label": "gpt-4o", "efforts": ["low", "medium", "high"]},
+      {"id": "deepseek", "label": "deepseek", "efforts": ["low", "medium", "high"]}
+    ]
+  },
+  "invoke": {
+    "adapter": "declarative",
+    "stream_format": "text",
+    "base_args": ["--message", "{prompt}", "--yes-always", "--no-auto-commits"],
+    "model_flag": "--model",
+    "effort_flag": null,
+    "cwd_flag": null,
+    "readonly_args": ["--chat-mode", "ask"],
+    "readonly_tools_args": [],
+    "write_args": [],
+    "prompt_mode": "template",
+    "env_allowlist": []
+  }
+}

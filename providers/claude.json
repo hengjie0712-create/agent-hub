@@ -1,0 +1,77 @@
+{
+  "schema_version": 1,
+  "id": "claude",
+  "name": "Claude Code",
+  "short": "Claude",
+  "bundle_id": "com.anthropic.claudefordesktop",
+  "color": "#d97757",
+  "default_role": "深度编码与重构专家",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "npm install -g @anthropic-ai/claude-code",
+  "order": 60,
+  "specialty_ranks": {
+    "code": 3,
+    "code_review": 3,
+    "verify": 3,
+    "analysis": 3,
+    "research": 3,
+    "plan": 3,
+    "doc": 3,
+    "frontend": 4,
+    "ui": 4,
+    "design": 4,
+    "ideation": 4,
+    "draft": 4,
+    "general": 3
+  },
+  "discovery": {
+    "binary": "claude",
+    "fallback_paths": ["~/.local/bin/claude", "/opt/homebrew/bin/claude", "/usr/local/bin/claude"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "stream"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "pro-3e", "label": "Pro 3亿/周", "unit": "tokens", "period": "week", "limit": 300000000},
+      {"id": "max5-10e", "label": "Max 5x 10亿/周", "unit": "tokens", "period": "week", "limit": 1000000000, "default": true},
+      {"id": "max20-30e", "label": "Max 20x 30亿/周", "unit": "tokens", "period": "week", "limit": 3000000000}
+    ]
+  },
+  "usage": {
+    "source": "native",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": true
+    }
+  },
+  "models": {
+    "source": "static",
+    "default_model": "claude-sonnet-4-6",
+    "default_effort": "",
+    "efforts": ["low", "medium", "high", "max"],
+    "options": [
+      {"id": "claude-opus-4-6", "label": "claude-opus-4-6", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "claude-sonnet-4-6", "label": "claude-sonnet-4-6", "efforts": ["low", "medium", "high", "max"]},
+      {"id": "claude-haiku-4-5", "label": "claude-haiku-4-5", "efforts": ["low", "medium", "high", "max"]}
+    ]
+  },
+  "invoke": {
+    "adapter": "builtin",
+    "stream_format": "stream-json",
+    "base_args": ["-p", "--output-format", "stream-json", "--verbose"],
+    "model_flag": "--model",
+    "effort_flag": null,
+    "cwd_flag": null,
+    "readonly_args": ["--permission-mode", "plan", "--max-turns", "8"],
+    "readonly_tools_args": ["--allowedTools", "Read,Glob,Grep"],
+    "write_args": ["--permission-mode", "acceptEdits"],
+    "prompt_mode": "flag:-p",
+    "env_allowlist": []
+  }
+}

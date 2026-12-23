@@ -1,0 +1,13 @@
+{
+  "messages": [
+    {
+      "timestamp": "2026-12-23T02:00:00Z",
+      "tokens": {
+        "promptTokenCount": 400,
+        "cachedContentTokenCount": 100,
+        "candidatesTokenCount": 80,
+        "thoughtsTokenCount": 20
+      }
+    }
+  ]
+}

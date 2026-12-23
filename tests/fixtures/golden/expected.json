@@ -1,0 +1,22 @@
+{
+  "claude": {
+    "calls": 2,
+    "input": 300,
+    "cached": 40,
+    "cacheWrite": 10,
+    "output": 80,
+    "reasoning": 0,
+    "total": 430,
+    "windows": []
+  },
+  "codex": {
+    "calls": 1,
+    "input": 150,
+    "cached": 300,
+    "cacheWrite": 50,
+    "output": 120,
+    "reasoning": 40,
+    "total": 620,
+    "windows": [12.0, 35.0]
+  }
+}

@@ -1,0 +1,248 @@
+<!doctype html>
+<html lang="zh-CN" data-theme="system">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<title>Agent Hub Studio v0.7</title>
+<script>
+  try {
+    var t = localStorage.getItem('agenthub_theme');
+    if (t === 'light' || t === 'dark' || t === 'system') document.documentElement.setAttribute('data-theme', t);
+  } catch (_) {}
+</script>
+<link rel="stylesheet" href="/assets/tokens.css" />
+<link rel="stylesheet" href="/assets/app.css" />
+</head>
+<body>
+<header class="topbar">
+  <div class="top-left">
+    <div class="brand">
+      <svg viewBox="130 130 764 764" width="26" height="26" aria-hidden="true">
+        <defs>
+          <linearGradient id="v5b-ring" x1="407" y1="407" x2="617" y2="617" gradientUnits="userSpaceOnUse">
+            <stop offset="0%" stop-color="#329F85"/><stop offset="25%" stop-color="#F8B435"/><stop offset="50%" stop-color="#FE6A3E"/><stop offset="75%" stop-color="#4290F7"/><stop offset="100%" stop-color="#3C96E1"/>
+          </linearGradient>
+        </defs>
+        <rect x="140" y="140" width="744" height="744" rx="168" fill="#FFFFFF" stroke="rgba(15,23,42,0.14)" stroke-width="10"/>
+        <circle cx="512" cy="512" r="105" fill="none" stroke="url(#v5b-ring)" stroke-width="24"/>
+        <circle cx="512" cy="512" r="93" fill="#0B0E14"/>
+        <circle cx="637" cy="273" r="48" fill="#4290F7"/>
+        <circle cx="764" cy="402" r="28" fill="#647AF8"/>
+        <circle cx="646" cy="749" r="42" fill="#F79432"/>
+        <circle cx="399" cy="729" r="28" fill="#E34A4F"/>
+        <circle cx="264" cy="626" r="38" fill="#2E9B87"/>
+        <circle cx="389" cy="320" r="30" fill="#FE6A3E"/>
+      </svg>
+      <span class="brand-title">Agent Hub</span>
+      <span class="brand-ver">v0.7</span>
+    </div>
+    <select class="run-pill-select" id="run-switcher" onchange="window.AgentHubApp.onSelectRunChange(this.value)" title="切换任务">
+      <option value="">暂无任务记录</option>
+    </select>
+    <button class="btn btn-primary btn-xs" id="btn-new-task" onclick="window.AgentHubApp.openLauncher('', 'standard')">+ 新建任务 <span class="kbd">⌘K</span></button>
+  </div>
+
+  <div class="top-right">
+    <div class="theme-switch" role="group" aria-label="主题切换">
+      <button class="theme-btn" data-theme-opt="light" onclick="window.AgentHubApp.applyTheme('light')">亮</button>
+      <button class="theme-btn" data-theme-opt="dark" onclick="window.AgentHubApp.applyTheme('dark')">暗</button>
+      <button class="theme-btn" data-theme-opt="system" onclick="window.AgentHubApp.applyTheme('system')">系统</button>
+    </div>
+    <span class="sse-badge" id="sse-badge" title="SQLite 跨进程实时事件流"><span class="sse-dot"></span><span id="sse-text">连接中</span></span>
+    <button class="btn btn-xs btn-icon" id="btn-refresh" onclick="window.AgentHubApp.refreshAll(true)" title="强制刷新">↻</button>
+  </div>
+</header>
+
+<!-- Human-in-the-Loop Confirmation Bar for write/worktree dispatches -->
+<div id="hitl-bar" role="alert">
+  <div class="hitl-info">
+    <span class="hitl-badge" id="hitl-countdown">HITL 确认 (30s)</span>
+    <span id="hitl-desc">即将执行写入操作</span>
+    <input type="text" class="ctl" id="hitl-cwd" placeholder="项目 Git 目录路径（worktree 必填）" />
+  </div>
+  <div class="hitl-actions">
+    <button class="btn btn-ok btn-xs" onclick="window.AgentHubApp.confirmHitl()">批准执行</button>
+    <button class="btn btn-xs" onclick="window.AgentHubApp.confirmHitl('delegate')">改只读执行</button>
+    <button class="btn btn-danger btn-xs" onclick="window.AgentHubApp.closeHitlBar('已取消写入操作')">取消</button>
+  </div>
+</div>
+
+<div class="workspace">
+  <aside class="sidebar">
+    <div class="nav-group">
+      <div class="nav-label"><span>COMMAND CORE</span><span id="count-core">(1)</span></div>
+      <div id="sidebar-core"><div class="skeleton skeleton-row"></div></div>
+    </div>
+    <div class="nav-group">
+      <div class="nav-label"><span>ACTIVE FLEET</span><span id="count-active">(0)</span></div>
+      <div id="sidebar-active">
+        <div class="skeleton skeleton-row"></div>
+        <div class="skeleton skeleton-row"></div>
+        <div class="skeleton skeleton-row"></div>
+      </div>
+    </div>
+    <div class="nav-group" style="margin-top:auto">
+      <div class="nav-label nav-toggle" onclick="window.AgentHubApp.toggleEcosystem()">
+        <span>DORMANT / ECOSYSTEM <span id="count-eco">(0)</span></span>
+        <span id="eco-arrow">▾</span>
+      </div>
+      <div class="ecosystem-list collapsed" id="sidebar-eco"></div>
+    </div>
+  </aside>
+
+  <main class="swarm-main">
+    <div class="swarm-header">
+      <div class="swarm-title-row">
+        <h1 class="swarm-title" id="swarm-title">Agent Hub 舰队工作台</h1>
+        <div class="swarm-head-pills" id="swarm-head-pills"></div>
+      </div>
+      <nav class="swarm-tabs" aria-label="Swarm 视图切换">
+        <button class="swarm-tab active" data-tab="overview" onclick="window.AgentHubApp.switchTab('overview')">概览</button>
+        <button class="swarm-tab" data-tab="board" onclick="window.AgentHubApp.switchTab('board')">消息板 <span class="tab-count" id="tab-count-board"></span></button>
+        <button class="swarm-tab" data-tab="members" onclick="window.AgentHubApp.switchTab('members')">成员 <span class="tab-count" id="tab-count-members"></span></button>
+        <button class="swarm-tab" data-tab="topology" onclick="window.AgentHubApp.switchTab('topology')">关系图</button>
+        <span class="tab-indicator" id="tab-indicator"></span>
+      </nav>
+    </div>
+
+    <div class="tab-viewport" id="view-overview"><div id="tab-overview"></div></div>
+
+    <div class="board-wrap" id="view-board" style="display:none">
+      <div class="board-scroll"><div class="board-inner" id="board-inner"></div></div>
+      <div id="followup-bar">
+        <div class="followup-inner">
+          <input type="text" class="ctl" id="followup-input" placeholder="针对当前任务继续追问或修正方向…" onkeydown="if(event.key==='Enter')window.AgentHubApp.submitFollowup()" disabled />
+          <button class="btn btn-accent btn-xs" id="btn-followup" onclick="window.AgentHubApp.submitFollowup()" disabled>追问</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="tab-viewport" id="view-members" style="display:none"><div id="tab-members"></div></div>
+    <div class="tab-viewport" id="view-topology" style="display:none"><div class="tab-panel-wide" id="tab-topology"></div></div>
+  </main>
+</div>
+
+<!-- New Task / Long-Run / Loop Launcher Modal (⌘K) -->
+<div class="modal-bg" id="launcher-modal" onclick="if(event.target===this)window.AgentHubApp.closeLauncher()">
+  <div class="modal">
+    <div class="modal-title-row">
+      <h3>新建调度任务</h3>
+      <button class="btn btn-xs" onclick="window.AgentHubApp.closeLauncher()">关闭</button>
+    </div>
+    <div>
+      <span class="field-lbl">执行时长策略</span>
+      <div class="seg-group" id="lc-profile-group">
+        <button type="button" class="seg-btn active" data-prof="standard" onclick="window.AgentHubApp.setLauncherProfile('standard')">标准</button>
+        <button type="button" class="seg-btn" data-prof="long" onclick="window.AgentHubApp.setLauncherProfile('long')">长程单次</button>
+        <button type="button" class="seg-btn" data-prof="loop" onclick="window.AgentHubApp.setLauncherProfile('loop')">持续循环 Loop</button>
+      </div>
+    </div>
+    <div class="form-grid">
+      <label><span class="field-lbl">目标 Agent</span>
+        <select class="ctl" id="lc-agent"></select>
+      </label>
+      <label><span class="field-lbl">任务模式</span>
+        <select class="ctl" id="lc-kind">
+          <option value="delegate">delegate（只读委派）</option>
+          <option value="review">review（独立复核）</option>
+          <option value="roundtable">roundtable（多轮圆桌）</option>
+          <option value="worktree">worktree（隔离改代码）</option>
+          <option value="write">write（单 Agent 写入）</option>
+        </select>
+      </label>
+    </div>
+    <div class="profile-panel" id="lc-long-opts">
+      <label><span class="field-lbl">最长运行时间</span>
+        <select class="ctl" id="lc-max-sec">
+          <option value="3600">1 小时</option>
+          <option value="7200" selected>2 小时</option>
+          <option value="21600">6 小时</option>
+          <option value="43200">12 小时</option>
+        </select>
+      </label>
+      <label><span class="field-lbl">空闲无输出超时</span>
+        <select class="ctl" id="lc-idle-sec">
+          <option value="300">5 分钟</option>
+          <option value="600" selected>10 分钟</option>
+          <option value="900">15 分钟</option>
+          <option value="1800">30 分钟</option>
+        </select>
+      </label>
+    </div>
+    <div class="profile-panel" id="lc-loop-opts">
+      <label><span class="field-lbl">最大轮次 (1–100)</span>
+        <input class="ctl" type="number" id="lc-rounds" value="10" min="1" max="100" />
+      </label>
+      <label><span class="field-lbl">轮间间隔 (秒)</span>
+        <input class="ctl" type="number" id="lc-interval" value="15" min="0" max="3600" />
+      </label>
+      <label><span class="field-lbl">提前收敛停止词（可选）</span>
+        <input class="ctl" type="text" id="lc-marker" placeholder="如 TASK_COMPLETE" />
+      </label>
+      <label><span class="field-lbl">最低剩余额度保护 (%)</span>
+        <input class="ctl" type="number" id="lc-min-quota" value="10" min="0" max="90" />
+      </label>
+    </div>
+    <div>
+      <span class="field-lbl">项目目录（可选，worktree 必填）</span>
+      <input class="ctl" type="text" id="lc-cwd" placeholder="/Users/..." style="width:100%" />
+    </div>
+    <div>
+      <span class="field-lbl">任务指令</span>
+      <textarea class="ctl" id="lc-prompt" placeholder="描述你想让该 Agent 长期执行或持续推进的目标…" style="width:100%"></textarea>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="window.AgentHubApp.closeLauncher()">取消</button>
+      <button class="btn btn-accent" onclick="window.AgentHubApp.submitLauncher()">启动任务</button>
+    </div>
+  </div>
+</div>
+
+<!-- Advanced Budget / Role Modal -->
+<div class="modal-bg" id="budget-modal" onclick="if(event.target===this)window.AgentHubApp.closeBudgetModal()">
+  <div class="modal">
+    <div class="modal-title-row">
+      <div class="modal-title-left"><span id="bm-icon"></span><h3 id="bm-title">高级预算与角色</h3></div>
+    </div>
+    <div class="form-grid">
+      <label><span class="field-lbl">参与调度</span><select class="ctl" id="bm-enabled"><option value="1">启用</option><option value="0">停用</option></select></label>
+      <label><span class="field-lbl">舰队分层</span><select class="ctl" id="bm-dormant"><option value="0">主力活跃</option><option value="1">按需休眠</option></select></label>
+      <label><span class="field-lbl">日 Token 软上限</span><input class="ctl" type="number" id="bm-daily" placeholder="留空不限" min="0" /></label>
+      <label><span class="field-lbl">周 Token 软上限</span><input class="ctl" type="number" id="bm-weekly" placeholder="留空不限" min="0" /></label>
+      <label><span class="field-lbl">月积分软上限</span><input class="ctl" type="number" id="bm-credit" placeholder="留空不限" step="0.1" min="0" /></label>
+      <label><span class="field-lbl">默认角色视角</span><input class="ctl" type="text" id="bm-role" placeholder="如：架构审查" /></label>
+    </div>
+    <div class="modal-foot">
+      <button class="btn" onclick="window.AgentHubApp.closeBudgetModal()">取消</button>
+      <button class="btn btn-primary" onclick="window.AgentHubApp.saveBudgetModal()">保存</button>
+    </div>
+  </div>
+</div>
+
+<!-- Worktree Diff Review Modal -->
+<div class="modal-bg" id="wt-modal" onclick="if(event.target===this)window.AgentHubApp.closeWorktreeDiff()">
+  <div class="modal modal-wide">
+    <div class="modal-title-row">
+      <h3 id="wt-diff-title">Worktree Diff 审查</h3>
+      <button class="btn btn-xs" onclick="window.AgentHubApp.closeWorktreeDiff()">关闭</button>
+    </div>
+    <div class="diff-meta" id="wt-diff-meta"></div>
+    <div class="diff-view" id="wt-diff-view"></div>
+    <div class="modal-foot">
+      <button class="btn btn-danger" onclick="window.AgentHubApp.discardWorktree(null)">丢弃并清理</button>
+      <button class="btn" onclick="window.AgentHubApp.mergeWorktree(null, 'squash')">Squash 合并</button>
+      <button class="btn btn-primary" onclick="window.AgentHubApp.mergeWorktree(null, 'merge')">合并到主分支</button>
+    </div>
+  </div>
+</div>
+
+<div id="toast"></div>
+
+<script src="/assets/api.js"></script>
+<script src="/assets/markdown.js"></script>
+<script src="/assets/topology.js"></script>
+<script src="/assets/worktree.js"></script>
+<script src="/assets/ui.js"></script>
+<script src="/assets/app.js"></script>
+</body>
+</html>

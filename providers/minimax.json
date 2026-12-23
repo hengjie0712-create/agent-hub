@@ -1,0 +1,78 @@
+{
+  "schema_version": 1,
+  "id": "minimax",
+  "name": "MiniMax Code",
+  "short": "MiniMax",
+  "bundle_id": "com.minimax.code.desktop",
+  "color": "#ea580c",
+  "default_role": "产品创意与交互体验",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "安装 MiniMax Code 桌面端或 `mcode` CLI",
+  "order": 40,
+  "specialty_ranks": {
+    "code": 4,
+    "code_review": 4,
+    "verify": 5,
+    "analysis": 4,
+    "research": 4,
+    "plan": 4,
+    "doc": 4,
+    "frontend": 1,
+    "ui": 1,
+    "design": 1,
+    "ideation": 1,
+    "draft": 1,
+    "general": 4
+  },
+  "discovery": {
+    "binary": "mcode",
+    "fallback_paths": ["~/.minimax-code/bin/mcode", "~/.local/bin/mcode"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "stream", "live_models"]
+  },
+  "quota": {
+    "type": "plan",
+    "presets": [
+      {"id": "lite-3e", "label": "轻量 3.3亿/周", "unit": "tokens", "period": "week", "limit": 330000000},
+      {"id": "std-8e", "label": "标准 8.5亿/周", "unit": "tokens", "period": "week", "limit": 850000000, "default": true},
+      {"id": "pro-18e", "label": "Pro 18亿/周", "unit": "tokens", "period": "week", "limit": 1800000000}
+    ]
+  },
+  "usage": {
+    "source": "native",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": true
+    }
+  },
+  "models": {
+    "source": "live_minimax",
+    "default_model": "minimax/MiniMax-M4",
+    "default_effort": "default",
+    "efforts": ["default", "low", "medium", "high", "xhigh", "max"],
+    "options": [
+      {"id": "minimax/MiniMax-M4", "label": "MiniMax-M4", "efforts": ["default", "low", "medium", "high", "xhigh", "max"]},
+      {"id": "minimax/MiniMax-M3", "label": "MiniMax-M3", "efforts": ["default", "low", "medium", "high", "xhigh", "max"]},
+      {"id": "minimax/MiniMax-M3.1-Flash", "label": "MiniMax-M3.1-Flash", "efforts": ["default", "low", "medium", "high", "xhigh", "max"]},
+      {"id": "minimax/DeepSeek-Flash", "label": "DeepSeek-Flash", "efforts": ["default", "low", "medium", "high", "xhigh", "max"]}
+    ]
+  },
+  "invoke": {
+    "adapter": "builtin",
+    "stream_format": "stream-json",
+    "base_args": ["exec", "--output-format", "stream-json"],
+    "model_flag": "--model",
+    "effort_flag": "--effort",
+    "cwd_flag": "--cwd",
+    "readonly_args": ["--max-steps", "8", "--permission", "off"],
+    "readonly_tools_args": [],
+    "write_args": ["--permission", "smart"],
+    "prompt_mode": "arg",
+    "env_allowlist": []
+  }
+}

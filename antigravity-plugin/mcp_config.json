@@ -1,0 +1,8 @@
+{
+  "mcpServers": {
+    "orchestrator": {
+      "command": "bash",
+      "args": ["${PLUGIN_ROOT}/bin/agenthub-mcp"]
+    }
+  }
+}

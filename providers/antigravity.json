@@ -1,0 +1,55 @@
+{
+  "schema_version": 1,
+  "id": "antigravity",
+  "name": "Antigravity",
+  "short": "Antigravity",
+  "bundle_id": "com.google.antigravity",
+  "color": "#0891b2",
+  "default_role": "总控协调与综合决策",
+  "default_dormant": false,
+  "tier_override": "core",
+  "install_hint": "安装 Google Antigravity 并确保 `agy` CLI 可用",
+  "order": 10,
+  "specialty_ranks": {},
+  "discovery": {
+    "binary": "agy",
+    "fallback_paths": ["~/.local/bin/agy"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "stream", "usage_live"]
+  },
+  "quota": {
+    "type": "official",
+    "presets": []
+  },
+  "usage": {
+    "source": "native",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": true
+    }
+  },
+  "models": {
+    "source": "cli",
+    "default_model": "",
+    "default_effort": "",
+    "efforts": [],
+    "options": []
+  },
+  "invoke": {
+    "adapter": "builtin",
+    "stream_format": "text",
+    "base_args": ["-p"],
+    "model_flag": "--model",
+    "effort_flag": null,
+    "cwd_flag": null,
+    "readonly_args": ["--mode", "plan"],
+    "readonly_tools_args": [],
+    "write_args": ["--mode", "accept-edits"],
+    "prompt_mode": "arg",
+    "env_allowlist": []
+  }
+}

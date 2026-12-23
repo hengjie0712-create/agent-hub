@@ -1,0 +1,4 @@
+{"type":"user","sessionId":"s1","cwd":"/tmp/demo","timestamp":"2026-12-23T01:00:00Z","message":{"role":"user","content":"Review helper"}}
+{"type":"assistant","sessionId":"s1","cwd":"/tmp/demo","timestamp":"2026-12-23T01:00:05Z","message":{"id":"msg_1","stop_reason":null,"usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":20}}}
+{"type":"assistant","sessionId":"s1","cwd":"/tmp/demo","timestamp":"2026-12-23T01:00:08Z","message":{"id":"msg_1","stop_reason":"end_turn","usage":{"input_tokens":100,"cache_read_input_tokens":40,"cache_creation_input_tokens":10,"output_tokens":50}}}
+{"type":"assistant","sessionId":"s1","cwd":"/tmp/demo","timestamp":"2026-12-23T01:01:00Z","message":{"id":"msg_2","stop_reason":"end_turn","usage":{"input_tokens":200,"cache_read_input_tokens":0,"cache_creation_input_tokens":0,"output_tokens":30}}}
