@@ -9,6 +9,9 @@ import threading
 import time
 from typing import Any, Dict, List, Optional
 
+from .logging_util import get_logger
+
+_LOG = get_logger("events")
 _MAX_QUEUE_SIZE = 64
 _LOCK = threading.Lock()
 _SUBSCRIBERS: List["queue.Queue[Dict[str, Any]]"] = []
@@ -78,7 +81,8 @@ def publish(event_type: str, payload: Dict[str, Any], *, persist: bool = True) -
                 origin_pid=os.getpid(),
                 created_at=now_ts,
             )
-        except Exception:
+        except Exception as exc:
+            _LOG.debug("event persist skipped (%s): %s", event_type, exc)
             persisted_seq = None
 
     dispatch_local(event_type, payload, seq=persisted_seq, ts=now_ts)
@@ -118,8 +122,8 @@ def start_db_tailer(
                             seq=seq,
                             ts=row.get("ts"),
                         )
-            except Exception:
-                pass
+            except Exception as exc:
+                _LOG.debug("event tailer poll error: %s", exc)
             stop.wait(interval)
 
     t = threading.Thread(target=_loop, name="agenthub-event-tailer", daemon=True)

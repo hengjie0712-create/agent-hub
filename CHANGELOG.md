@@ -2,6 +2,36 @@
 
 All notable changes to Agent Hub are documented in this file.
 
+## [0.10.0] - 2026-12-26
+
+### Added
+- **Manifest v2 & ACP v1 Pilot** (`hub/providers.py`, `hub/acp_client.py`, `hub/adapters.py`, `providers/opencode.json`, `docs/PROVIDERS.md`): Supports `schema_version` 1 & 2, structured `capabilities`, pure-stdlib JSON-RPC 2.0 ACP v1 stdio client (`initialize` → `session/new` → `session/prompt` + `session/update` + fail-closed `session/request_permission` + `session/cancel`), and transparent CLI fallback when `fallback_to_cli` is enabled.
+- **Independent Verification Harness** (`hub/verifier.py`, `hub/db.py`, `hub/worktree.py`, `hub/orchestrator.py`, `hub/longrun.py`, `hub/mcp_server.py`, `hub/cli.py`, `hub/server.py`): Schema migration `5` adds `verify_cmd` / `verification_json` / `verification_status`; enforces command and independent non-self-approving reviewer gates (`VERDICT: PASS`), rejects premature loop `stop_marker` convergence on failing checks, and adds `worktree verify` + `merge --require-verified`.
+- **Open-Source Launch Suite**: Zero-dependency `pyproject.toml` (`agenthub` / `agenthub-mcp`), bilingual `EN / ZH` Web Cockpit (`hub/web/assets/i18n.js`) + verification UI controls (`hub/web/index.html`, `hub/web/assets/worktree.js`, `hub/web/assets/app.js`), Playwright E2E suite (`tests/e2e/test_studio_e2e.py`), updated CI (`.github/workflows/ci.yml`), automated Release pipeline (`.github/workflows/release.yml`), and `README.en.md` / `CONTRIBUTING.md` / `SECURITY.md`.
+- **Desktop Pet UX Refinements** (`Sources/AgentHub/PetWindowController.swift`, `Sources/AgentHub/AppModel.swift`): Pet drags cleanly down to the physical screen bottom beside the macOS Dock (dialog/bubbles stay above Dock); click-to-open is now default (`petClickToOpenSeededV091`), verified 7/7 in `--exercise-pet`.
+
+## [0.9.1] - 2026-12-26
+
+### Added
+- **Honest Outcome / Coverage Semantics & `retry_missing`** (`hub/db.py`, `hub/orchestrator.py`, `hub/mcp_server.py`, `hub/cli.py`, `hub/server.py`): Schema migration `4` adds `outcome`, `coverage_json`, `stop_reason`, `selection_mode`, `memory_cross_project`, and `proactive_allow_external_polish`. Partial multi-agent reviews report `outcome="partial"` with exact missing list; `retry_missing` re-runs only missing agents.
+- **Zero-Cost Offline Demo (`agenthub demo`)** & **Compact MCP Summaries**: Runs a local 2-CLI mock review → partial `1/2` → retry missing → complete `2/2` with zero network/API cost; `agenthub_jobs` defaults to concise summaries and returns immediately on `paused`.
+- **In-Process AppKit GUI Suite (`--exercise-pet`)**: 6 real window/Combine/timer checks verifying dock/hover/pin/auto-hide flows.
+- **Google-Palette 4-D NEST Pet with Live 3D Eyes** (`packaging/pet-nest.png`, `Sources/AgentHub/SingularityPetView.swift`): Harmonic-inpainted velvet dome with 3D gaze tracking, double-blinks, idle curious glances, thinking scan, alert reactions, sleeping crescents, and inward edge-peek glance.
+
+### Fixed & Hardened
+- **Write/Worktree Fail-Closed** (`hub/orchestrator.py`, `hub/longrun.py`, `hub/adapters.py`): Refuses missing/invalid project dirs or non-Git repos before spawning; removes fallback to `HOME`/`cwd` for write mode.
+- **Cross-Process Cancellation Guard**: Persists cancel intent before signalling processes and enforces `guard_not_cancelled` on terminal run updates; `is_cancelled` checks SQLite across processes.
+- **Unified `selection` (`strict` / `prefer` / `auto`)**: Explicit member picks default to `strict` (never silently swapped by priority stars); empty intersections fail with clear errors.
+- **Rolling Failure-Rate Circuit Breaker**: Loops pause automatically when ≥ 6 of the last 10 rounds fail.
+- **Declarative Provider Hardening**: `{model}` / `{effort}` template substitution (fixing `ollama.json`), unknown placeholder rejection, `prompt_mode="stdin"`, minimal baseline env for declarative CLIs, built-in override guard, strict non-zero `--version` probes, and `quick_ping` echo token check.
+- **Privacy Defaults & Plugin Strict Validation**: Project-scoped memory lookup by default, opt-in proactive external LLM polish (`local-rules` default), and `antigravity-plugin/plugin.json` trimmed to 3 prompts (review first) with 0 warnings on `agy plugin validate`.
+- **Pet Window Animation Fixes**: Replaced 7 silent no-op `animator().setFrameOrigin` calls with `animator().setFrame(..., display: true)`, fixed `0.15s < 0.18s` hide-animation cancel loop via `isCompanionHiding`, eliminated `mouseExited` 1px hotzone deadlock, enabled free-floating hover-expand, and fixed `pin` toggle when closed.
+
+## [0.9.0] - 2026-12-26
+
+### Added
+- Native Companion Drawer (`对话 / 洞察 / 设置`), economy auto-routing (`省钱自动` incl. free local `ollama`), cross-agent redacted SQLite FTS5 memory (`hub/memory.py`), quiet-hours proactive reflection (`hub/proactive.py`), rotating redacted logs & diagnostics (`hub/logging_util.py`), formal SQLite `schema_migrations`, daemon health/version restart & port fallback, `SMAppService` launch-at-login, global hotkey presets, and Swift `--contract-test`.
+
 ## [0.8.1] - 2026-12-23
 
 ### Added

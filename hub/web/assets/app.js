@@ -10,6 +10,10 @@ window.AgentHubApp = (function () {
     watchdog: null,
     watchdogProjectFilter: 'all',
     watchdogShowIdle: false,
+    projects: [],
+    activeAntigravityProject: '',
+    cwdMenuOpen: false,
+    stepPhaseMeta: {},
     handoffView: null,
     handoffShowPrev: false,
     runs: [],
@@ -68,6 +72,13 @@ window.AgentHubApp = (function () {
   function copyCodeBlock(btn) {
     const code = btn?.closest('.md-pre-wrap')?.querySelector('pre code')?.textContent || '';
     if (code) copyText(code, '代码');
+  }
+
+  function applyLang(lang) {
+    if (!window.AgentHubI18n) return;
+    window.AgentHubI18n.setLang(lang);
+    updateTabIndicator();
+    renderActiveTab();
   }
 
   function applyTheme(mode) {
@@ -340,18 +351,187 @@ window.AgentHubApp = (function () {
     document.querySelectorAll('#lc-profile-group .seg-btn').forEach(b => {
       b.classList.toggle('active', b.getAttribute('data-prof') === STATE.launcherProfile);
     });
+    const stdEl = document.getElementById('lc-std-opts');
+    if (stdEl) stdEl.classList.toggle('open', STATE.launcherProfile === 'standard');
     document.getElementById('lc-long-opts').classList.toggle('open', STATE.launcherProfile === 'long');
     document.getElementById('lc-loop-opts').classList.toggle('open', STATE.launcherProfile === 'loop');
+    updateDirMetaUI();
+  }
+
+  function updateDirMetaUI() {
+    const cwdEl = document.getElementById('lc-cwd');
+    const clearBtn = document.getElementById('lc-cwd-clear');
+    const agyBtn = document.getElementById('lc-use-agy-proj');
+    const warnEl = document.getElementById('lc-cwd-warn');
+    const val = (cwdEl?.value || '').trim();
+    if (clearBtn) clearBtn.classList.toggle('show', Boolean(val));
+    if (agyBtn) {
+      const agy = STATE.activeAntigravityProject || '';
+      const showAgy = Boolean(agy && agy.replace(/\/+$/, '') !== val.replace(/\/+$/, ''));
+      agyBtn.style.display = showAgy ? 'inline-flex' : 'none';
+      if (showAgy) {
+        const base = agy.split('/').filter(Boolean).pop() || agy;
+        agyBtn.textContent = `使用当前活跃项目 (${base})`;
+        agyBtn.title = agy;
+      }
+    }
+    if (warnEl) {
+      const kind = document.getElementById('lc-kind')?.value || 'delegate';
+      const norm = val.replace(/\/+$/, '');
+      const matched = (STATE.projects || []).find(p => String(p.path || '').replace(/\/+$/, '') === norm);
+      if (kind === 'worktree' && norm && matched && matched.isGit === false) {
+        warnEl.style.display = 'block';
+        warnEl.textContent = '⚠ 当前所选目录未检测到 .git 仓库，worktree 隔离模式可能无法启动。';
+      } else {
+        warnEl.style.display = 'none';
+      }
+    }
+  }
+
+  async function loadProjects() {
+    try {
+      const data = await API.request('/api/projects');
+      STATE.projects = Array.isArray(data.projects) ? data.projects : [];
+      STATE.activeAntigravityProject = String(data.activeAntigravityProject || '');
+      const dl = document.getElementById('hitl-projects-list');
+      if (dl) {
+        dl.innerHTML = STATE.projects.map(p => `<option value="${UI.esc(p.path)}">${UI.esc(p.name)}${p.isGit ? ' [Git]' : ''}</option>`).join('');
+      }
+      if (STATE.cwdMenuOpen) UI.renderProjectDropdown(STATE, document.getElementById('lc-cwd')?.value || '');
+      updateDirMetaUI();
+      return data;
+    } catch (_) {
+      return null;
+    }
+  }
+
+  function openCwdMenu() {
+    STATE.cwdMenuOpen = true;
+    const menu = document.getElementById('lc-cwd-menu');
+    if (menu) {
+      UI.renderProjectDropdown(STATE, document.getElementById('lc-cwd')?.value || '');
+      menu.classList.add('open');
+    }
+  }
+
+  function closeCwdMenu() {
+    STATE.cwdMenuOpen = false;
+    document.getElementById('lc-cwd-menu')?.classList.remove('open');
+  }
+
+  function toggleCwdMenu() {
+    if (STATE.cwdMenuOpen) closeCwdMenu();
+    else {
+      loadProjects();
+      openCwdMenu();
+      document.getElementById('lc-cwd')?.focus();
+    }
+  }
+
+  function onCwdInput() {
+    const val = (document.getElementById('lc-cwd')?.value || '').trim();
+    try { localStorage.setItem('agenthub_last_cwd', val); } catch (_) {}
+    updateDirMetaUI();
+    if (!STATE.cwdMenuOpen) openCwdMenu();
+    else UI.renderProjectDropdown(STATE, val);
+  }
+
+  function pickProjectDir(path) {
+    const clean = String(path || '').trim();
+    const el = document.getElementById('lc-cwd');
+    if (el) el.value = clean;
+    try { localStorage.setItem('agenthub_last_cwd', clean); } catch (_) {}
+    closeCwdMenu();
+    updateDirMetaUI();
+  }
+
+  function clearProjectDir() {
+    const el = document.getElementById('lc-cwd');
+    if (el) { el.value = ''; el.focus(); }
+    try { localStorage.setItem('agenthub_last_cwd', ''); } catch (_) {}
+    updateDirMetaUI();
+    if (STATE.cwdMenuOpen) UI.renderProjectDropdown(STATE, '');
+  }
+
+  function useActiveAntigravityProject() {
+    if (!STATE.activeAntigravityProject) return;
+    pickProjectDir(STATE.activeAntigravityProject);
+    toast('已填入当前活跃 Antigravity 项目');
+  }
+
+  async function toggleProjectPin(path, nextPinned) {
+    if (!path) return;
+    try {
+      const data = await API.request('/api/projects/pin', {
+        method: 'POST',
+        body: JSON.stringify({ path, pinned: Boolean(nextPinned) })
+      });
+      STATE.projects = Array.isArray(data.projects) ? data.projects : STATE.projects;
+      STATE.activeAntigravityProject = String(data.activeAntigravityProject || STATE.activeAntigravityProject || '');
+      UI.renderProjectDropdown(STATE, document.getElementById('lc-cwd')?.value || '');
+      toast(nextPinned ? '已收藏到项目列表顶部' : '已取消收藏');
+    } catch (err) {
+      toast(`操作失败：${err.message}`);
+    }
+  }
+
+  function onNativeDirectoryPicked(path, targetId) {
+    const tid = targetId || 'lc-cwd';
+    const el = document.getElementById(tid);
+    const clean = String(path || '').trim();
+    if (!clean) return;
+    if (el) el.value = clean;
+    if (tid === 'lc-cwd') {
+      try { localStorage.setItem('agenthub_last_cwd', clean); } catch (_) {}
+      closeCwdMenu();
+      updateDirMetaUI();
+    }
+    toast(`已选择目录：${clean.split('/').filter(Boolean).pop() || clean}`);
+  }
+
+  async function browseProjectDirectory(targetId) {
+    const tid = targetId || 'lc-cwd';
+    const curVal = (document.getElementById(tid)?.value || '').trim();
+    const wk = window.webkit?.messageHandlers?.agentHub;
+    if (wk && typeof wk.postMessage === 'function') {
+      try {
+        wk.postMessage({ action: 'pickDirectory', target: tid, initialPath: curVal });
+        return;
+      } catch (_) {}
+    }
+    try {
+      const res = await API.request('/api/projects/browse', {
+        method: 'POST',
+        body: JSON.stringify({ initial_path: curVal || undefined })
+      });
+      if (res.ok && res.path) {
+        onNativeDirectoryPicked(res.path, tid);
+      } else if (!res.cancelled && res.error) {
+        toast(res.error);
+      }
+    } catch (err) {
+      toast(`唤起目录选择失败：${err.message}`);
+    }
   }
 
   function openLauncher(agentId, profile) {
     UI.populateLauncherAgents(STATE, agentId || '');
     setLauncherProfile(profile || 'standard');
+    const cwdEl = document.getElementById('lc-cwd');
+    if (cwdEl) {
+      let lastCwd = null;
+      try { lastCwd = localStorage.getItem('agenthub_last_cwd'); } catch (_) {}
+      if (lastCwd !== null) cwdEl.value = lastCwd;
+    }
+    closeCwdMenu();
+    loadProjects();
+    updateDirMetaUI();
     document.getElementById('launcher-modal').classList.add('open');
     setTimeout(() => document.getElementById('lc-prompt')?.focus(), 50);
   }
 
   function closeLauncher() {
+    closeCwdMenu();
     document.getElementById('launcher-modal').classList.remove('open');
   }
 
@@ -360,12 +540,14 @@ window.AgentHubApp = (function () {
     const agent = (document.getElementById('lc-agent')?.value || '').trim();
     const kind = document.getElementById('lc-kind')?.value || 'delegate';
     const cwd = (document.getElementById('lc-cwd')?.value || '').trim() || undefined;
+    try { localStorage.setItem('agenthub_last_cwd', cwd || ''); } catch (_) {}
     const prof = STATE.launcherProfile;
     const body = {
       kind,
       prompt,
       title: prompt.slice(0, 42),
       execution_profile: prof,
+      enforce_priority: !agent,
       background: true,
       detach: prof !== 'standard'
     };
@@ -374,7 +556,9 @@ window.AgentHubApp = (function () {
       body.auto_fallback = false;
     }
     if (cwd) body.project_path = cwd;
-    if (prof === 'long') {
+    if (prof === 'standard') {
+      body.timeout_preset = document.getElementById('lc-timeout-preset')?.value || 'auto';
+    } else if (prof === 'long') {
       body.max_timeout_sec = Number(document.getElementById('lc-max-sec')?.value || 7200);
       body.idle_timeout_sec = Number(document.getElementById('lc-idle-sec')?.value || 600);
     } else if (prof === 'loop') {
@@ -385,6 +569,8 @@ window.AgentHubApp = (function () {
       body.idle_timeout_sec = 600;
       body.max_timeout_sec = 7200;
     }
+    const vcmd = (document.getElementById('lc-verify-cmd')?.value || '').trim();
+    if (vcmd) body.verify_cmd = vcmd;
     return body;
   }
 
@@ -512,14 +698,30 @@ window.AgentHubApp = (function () {
     saveModel(agentId);
   }
   async function saveModel(agentId) {
-    const model = document.getElementById('insp-model')?.value || '', effort = document.getElementById('insp-effort')?.value || '';
+    const model = document.getElementById('insp-model')?.value || '';
+    const effort = document.getElementById('insp-effort')?.value || '';
+    const advEl = document.getElementById('insp-advisor');
+    const body = { model, effort };
+    if (advEl) body.advisor = advEl.value;
     try {
-      const res = await API.request(`/api/budgets/${encodeURIComponent(agentId)}`, { method: 'POST', body: JSON.stringify({ model, effort }) });
+      const res = await API.request(`/api/budgets/${encodeURIComponent(agentId)}`, { method: 'POST', body: JSON.stringify(body) });
       const a = UI.getAgent(STATE, agentId);
       if (a) { a.budget = res.budget; a.models = res.models; if (res.quota) a.quota = res.quota; }
       UI.renderSidebar(STATE);
-      toast(`${agentId} 模型已切换：${res.models?.currentSpec || '默认'}`);
+      renderActiveTab();
+      toast(`${agentId} 模型已切换：${UI.formatModelDisplay(res.models) || res.models?.currentSpec || '默认'}`);
     } catch (err) { toast(`保存失败：${err.message}`); }
+  }
+  async function applyAdvisorPreset(agentId, model, effort, advisor) {
+    try {
+      const body = { model: model || '', effort: effort || '', advisor: advisor != null ? advisor : '' };
+      const res = await API.request(`/api/budgets/${encodeURIComponent(agentId)}`, { method: 'POST', body: JSON.stringify(body) });
+      const a = UI.getAgent(STATE, agentId);
+      if (a) { a.budget = res.budget; a.models = res.models; if (res.quota) a.quota = res.quota; }
+      UI.renderSidebar(STATE);
+      renderActiveTab();
+      toast(`${agentId} 已应用：${UI.formatModelDisplay(res.models) || res.models?.currentSpec || '默认'}`);
+    } catch (err) { toast(`应用顾问模式失败：${err.message}`); }
   }
   async function saveQuotaPreset(agentId, presetId) {
     try {
@@ -530,6 +732,22 @@ window.AgentHubApp = (function () {
       renderActiveTab();
       toast(`已切换套餐预设`);
     } catch (err) { toast(`切换失败：${err.message}`); }
+  }
+  async function togglePriority(agentId, nextVal) {
+    try {
+      await API.request(`/api/budgets/${encodeURIComponent(agentId)}`, {
+        method: 'POST',
+        body: JSON.stringify({ priority_dispatch: Boolean(nextVal) })
+      });
+      const a = UI.getAgent(STATE, agentId);
+      const name = a?.name || agentId;
+      toast(nextVal ? `★ 已将 ${name} 设为强制优先派发` : `已取消 ${name} 的强制优先派发`);
+      await loadOverview(false);
+      if (document.getElementById('launcher-modal')?.classList.contains('open')) {
+        const curSel = document.getElementById('lc-agent')?.value || '';
+        UI.populateLauncherAgents(STATE, curSel);
+      }
+    } catch (err) { toast(`设置优先失败：${err.message}`); }
   }
   async function toggleDormant(agentId, dormant) {
     try {
@@ -590,6 +808,74 @@ window.AgentHubApp = (function () {
       toast('已保存预算与角色配置');
       await loadOverview(false);
     } catch (err) { toast(`保存失败：${err.message}`); }
+  }
+
+  function openCalibrateModal(agentId) {
+    const a = UI.getAgent(STATE, agentId); if (!a) return;
+    const isCredit = agentId === 'workbuddy' || agentId === 'qoder';
+    const q = a.quota || {};
+    const cal = q.calibration || {};
+    STATE.calAgentId = agentId;
+    document.getElementById('cal-icon').innerHTML = UI.renderAgentIcon(a.id, 26);
+    document.getElementById('cal-title').textContent = `${a.name} · 校准官方剩余额度`;
+    document.getElementById('cal-credits-fields').style.display = isCredit ? 'grid' : 'none';
+    document.getElementById('cal-pct-fields').style.display = isCredit ? 'none' : 'grid';
+    document.getElementById('cal-btn-clear').style.display = q.calibrated ? 'inline-flex' : 'none';
+    if (isCredit) {
+      document.getElementById('cal-rem-credits').value = q.remaining != null ? Math.round(q.remaining) : '';
+      document.getElementById('cal-limit-credits').value = cal.anchor_limit || q.limit || '';
+      document.getElementById('cal-reset-date').value = cal.reset_at ? String(cal.reset_at).slice(0, 10) : '';
+    } else {
+      document.getElementById('cal-window').value = cal.window || 'fiveHour';
+      document.getElementById('cal-rem-pct').value = q.remainingPercent != null ? Math.round(q.remainingPercent) : '';
+      document.getElementById('cal-reset-hours').value = '';
+    }
+    document.getElementById('calibrate-modal').classList.add('open');
+  }
+  function closeCalibrateModal() {
+    document.getElementById('calibrate-modal').classList.remove('open');
+    STATE.calAgentId = null;
+  }
+  async function saveCalibrateModal() {
+    const id = STATE.calAgentId; if (!id) return;
+    const isCredit = id === 'workbuddy' || id === 'qoder';
+    let payload = {};
+    if (isCredit) {
+      const remStr = document.getElementById('cal-rem-credits').value;
+      if (remStr === '') { toast('请填写当前官方剩余积分'); return; }
+      payload = { mode: 'credits', remaining: Number(remStr) };
+      const limStr = document.getElementById('cal-limit-credits').value;
+      if (limStr !== '') payload.limit = Number(limStr);
+      const rDate = document.getElementById('cal-reset-date').value;
+      if (rDate) payload.reset_at = `${rDate}T00:00:00Z`;
+    } else {
+      const pctStr = document.getElementById('cal-rem-pct').value;
+      if (pctStr === '') { toast('请填写当前官方剩余比例'); return; }
+      payload = {
+        mode: 'percent',
+        window: document.getElementById('cal-window').value || 'fiveHour',
+        remaining_percent: Number(pctStr)
+      };
+      const rHours = document.getElementById('cal-reset-hours').value;
+      if (rHours !== '' && Number(rHours) > 0) {
+        payload.reset_at = new Date(Date.now() + Number(rHours) * 3600 * 1000).toISOString();
+      }
+    }
+    try {
+      await API.request(`/api/budgets/${encodeURIComponent(id)}/calibrate`, { method: 'POST', body: JSON.stringify(payload) });
+      closeCalibrateModal();
+      toast(`已保存 ${id} 额度校准锚点`);
+      await loadOverview(false);
+    } catch (err) { toast(`校准失败：${err.message}`); }
+  }
+  async function clearCalibration() {
+    const id = STATE.calAgentId; if (!id) return;
+    try {
+      await API.request(`/api/budgets/${encodeURIComponent(id)}/calibrate`, { method: 'POST', body: JSON.stringify({ clear: true }) });
+      closeCalibrateModal();
+      toast(`已清除 ${id} 校准锚点，恢复估算`);
+      await loadOverview(false);
+    } catch (err) { toast(`清除失败：${err.message}`); }
   }
 
   async function loadOverview(force) {
@@ -746,7 +1032,7 @@ window.AgentHubApp = (function () {
     const a = UI.getAgent(STATE, agentId);
     mSel.disabled = false;
     eSel.disabled = false;
-    const rawSpec = String(currentSpec || '');
+    const rawSpec = String(currentSpec || '').split('+')[0].split('@')[0];
     const parts = rawSpec.split('$');
     const curModel = parts[0] || '';
     const curEffort = parts[1] || '';
@@ -771,8 +1057,8 @@ window.AgentHubApp = (function () {
     document.getElementById('wc-auto-compress').value = cfg.auto_compress === false ? '0' : '1';
     document.getElementById('wc-notify-yellow').value = cfg.notify_yellow ? '1' : '0';
     document.getElementById('wc-notify-red').value = cfg.notify_red === false ? '0' : '1';
-    document.getElementById('wc-yellow-tok').value = cfg.yellow_tokens || 450000;
-    document.getElementById('wc-red-tok').value = cfg.red_tokens || 650000;
+    document.getElementById('wc-yellow-tok').value = cfg.yellow_tokens || 300000;
+    document.getElementById('wc-red-tok').value = cfg.red_tokens || 400000;
     document.getElementById('wc-yellow-lat').value = cfg.yellow_avg_latency_sec || 45;
     document.getElementById('wc-red-lat').value = cfg.red_step_latency_sec || 90;
     document.getElementById('wc-cooldown').value = cfg.notify_cooldown_min || 20;
@@ -802,8 +1088,8 @@ window.AgentHubApp = (function () {
       auto_compress: document.getElementById('wc-auto-compress').value === '1',
       notify_yellow: document.getElementById('wc-notify-yellow').value === '1',
       notify_red: document.getElementById('wc-notify-red').value === '1',
-      yellow_tokens: Number(document.getElementById('wc-yellow-tok').value || 450000),
-      red_tokens: Number(document.getElementById('wc-red-tok').value || 650000),
+      yellow_tokens: Number(document.getElementById('wc-yellow-tok').value || 300000),
+      red_tokens: Number(document.getElementById('wc-red-tok').value || 400000),
       yellow_avg_latency_sec: Number(document.getElementById('wc-yellow-lat').value || 45),
       red_step_latency_sec: Number(document.getElementById('wc-red-lat').value || 90),
       notify_cooldown_min: Number(document.getElementById('wc-cooldown').value || 20),
@@ -867,11 +1153,17 @@ window.AgentHubApp = (function () {
     const wcModal = document.getElementById('watchdog-cfg-modal');
     if (wcModal && wcModal.classList.contains('open')) { closeWatchdogConfig(); return true; }
     const lm = document.getElementById('launcher-modal');
-    if (lm && lm.classList.contains('open')) { closeLauncher(); return true; }
+    if (lm && lm.classList.contains('open')) {
+      if (STATE.cwdMenuOpen) { closeCwdMenu(); return true; }
+      closeLauncher();
+      return true;
+    }
     const wtModal = document.getElementById('wt-modal');
     if (wtModal && wtModal.classList.contains('open')) { WT.closeDiff(); return true; }
     const bm = document.getElementById('budget-modal');
     if (bm && bm.classList.contains('open')) { closeBudgetModal(); return true; }
+    const cm = document.getElementById('calibrate-modal');
+    if (cm && cm.classList.contains('open')) { closeCalibrateModal(); return true; }
     window.webkit?.messageHandlers?.agentHub?.postMessage('close');
     return false;
   }
@@ -887,6 +1179,10 @@ window.AgentHubApp = (function () {
     applyCoreState();
     applyTheme(savedTheme);
     window.addEventListener('resize', updateTabIndicator);
+    document.getElementById('lc-kind')?.addEventListener('change', updateDirMetaUI);
+    document.addEventListener('click', e => {
+      if (STATE.cwdMenuOpen && !e.target.closest('.dir-picker-wrap')) closeCwdMenu();
+    });
     document.addEventListener('keydown', e => {
       if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === 'k') {
         e.preventDefault();
@@ -911,6 +1207,7 @@ window.AgentHubApp = (function () {
     }, 1000);
 
     window.__agentHubHandleEsc = handleEsc;
+    if (window.AgentHubI18n) window.AgentHubI18n.applyDom(document);
     switchTab('overview');
 
     refreshAll(false).then(() => {
@@ -931,6 +1228,16 @@ window.AgentHubApp = (function () {
           const sid = String(p.step_id || '');
           const tEl = document.querySelector(`[data-timer-step="${CSS.escape(sid)}"]`);
           if (tEl && p.elapsed_ms) tEl.textContent = UI.fmtDuration(p.elapsed_ms);
+          if (p.phase_meta && p.phase_meta.label) {
+            STATE.stepPhaseMeta[sid] = p.phase_meta;
+            const pEl = document.querySelector(`[data-phase-step="${CSS.escape(sid)}"]`);
+            if (pEl) {
+              pEl.textContent = p.phase_meta.label;
+              pEl.style.display = 'inline-flex';
+              pEl.classList.toggle('extended', p.phase_meta.phase === 'extended' || Number(p.phase_meta.extensions_used || 0) > 0);
+              if (p.phase_meta.policy_summary) pEl.title = p.phase_meta.policy_summary;
+            }
+          }
           if (STATE.activeTab === 'board') {
             scheduleDebouncedRefresh(false, true);
           }
@@ -958,15 +1265,19 @@ window.AgentHubApp = (function () {
   }
 
   return {
-    init, applyTheme, switchTab, toggleCore, toggleEcosystem, toggleOverviewAllRuns, toggleBoardPrompt, openRunInBoard,
+    init, applyTheme, applyLang, switchTab, toggleCore, toggleEcosystem, toggleOverviewAllRuns, toggleBoardPrompt, openRunInBoard,
     selectAgent, inspectFromTopology, jumpToStep,
     pickRolePreset, applySelectedRoleTemplate, markMemberPersonaDirty, onMemberPersonaInput,
     toggleMemberPersonaPreview, clearMemberPersona, saveMemberPersona,
     onSelectRunChange, toggleStepExpand, toggleStepRaw,
     openLauncher, closeLauncher, setLauncherProfile, submitLauncher,
+    loadProjects, openCwdMenu, closeCwdMenu, toggleCwdMenu, onCwdInput,
+    pickProjectDir, clearProjectDir, useActiveAntigravityProject, toggleProjectPin,
+    browseProjectDirectory, onNativeDirectoryPicked,
     confirmHitl, closeHitlBar, pauseRun, resumeRun, submitFollowup, cancelActiveRun,
-    onModelChange, saveModel, saveQuotaPreset, toggleDormant, clearCooldown, pingAgent,
+    onModelChange, saveModel, applyAdvisorPreset, saveQuotaPreset, togglePriority, toggleDormant, clearCooldown, pingAgent,
     openBudgetModal, closeBudgetModal, saveBudgetModal,
+    openCalibrateModal, closeCalibrateModal, saveCalibrateModal, clearCalibration,
     scanWatchdogNow, setWatchdogProjectFilter, toggleWatchdogIdle,
     triggerWatchdogCompress, muteWatchdogSession, linkWatchdogParent, launchHandoff,
     openHandoffModal, closeHandoffModal, toggleHandoffPrev,
@@ -975,6 +1286,7 @@ window.AgentHubApp = (function () {
     refreshAll, copyText, copyCodeBlock,
     openWorktreeDiff: wtId => WT.openDiff(wtId, wtDeps()),
     closeWorktreeDiff: () => WT.closeDiff(),
+    verifyWorktree: wtId => WT.verify(wtId, wtDeps()),
     mergeWorktree: (wtId, strategy) => WT.merge(wtId, strategy, wtDeps()),
     discardWorktree: wtId => WT.discard(wtId, wtDeps())
   };

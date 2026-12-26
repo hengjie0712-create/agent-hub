@@ -6,12 +6,25 @@ import AgentHubCore
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNUserNotificationCenterDelegate {
+    private enum PopoverAnchor {
+        case statusItem
+        case pet
+    }
+
     private let model = AppModel()
     private let daemon = DaemonManager()
+    private lazy var companion = CompanionStore(
+        baseURLProvider: { [weak self] in self?.daemon.activeBaseURL ?? DaemonManager.baseURL },
+        tokenProvider: { [weak self] in self?.model.hubAuthToken() },
+        onHotKeyChanged: { [weak self] preset in self?.registerPrimaryHotKey(preset: preset) }
+    )
     private lazy var studio = StudioWindowController(daemon: daemon)
+    private var petController: PetWindowController?
     private var statusItem: NSStatusItem!
     private let popover = NSPopover()
     private var hotKey: HotKey?
+    private var dockHotKey: HotKey?
+    private var previousFrontmostApp: NSRunningApplication?
     private var keyMonitor: Any?
     private var observers: [NSObjectProtocol] = []
     private var cancellables: Set<AnyCancellable> = []
@@ -27,23 +40,44 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         configureMainMenu()
         configureStatusItem()
         configurePopover()
+        configurePet()
         installKeyMonitor()
         observeApps()
         observeModel()
         configureNotifications()
 
-        hotKey = HotKey(keyCode: HotKey.space, modifiers: HotKey.option) { [weak self] in
-            self?.togglePopover()
+        daemon.onBaseURLChanged = { [weak self] newURL in
+            self?.model.setBaseURL(newURL)
         }
-        model.hotKeyRegistered = (hotKey != nil)
-        NSLog("[AgentHub] hotkey ⌥Space registered: %@", hotKey == nil ? "no (taken by another app?)" : "yes")
+        model.onCompanionMessageUpdate = { [weak self] dto in
+            self?.companion.handleMessageUpdate(dto)
+        }
+        model.onCompanionReply = { [weak self] dto in
+            self?.companion.handleReply(dto)
+        }
+        model.onProactiveInsight = { [weak self] dto in
+            self?.companion.handleProactiveInsight(dto)
+        }
+        model.onShouldSuppressProactiveBubble = { [weak self] in
+            self?.petController?.isAnotherAppFullscreen() ?? false
+        }
+
+        registerPrimaryHotKey(preset: companion.hotKeyPreset)
+        dockHotKey = HotKey(keyCode: HotKey.space, modifiers: HotKey.option | HotKey.shift) { [weak self] in
+            guard let self, self.model.petEnabled else { return }
+            self.petController?.toggleDockPeek()
+        }
+        NSLog("[AgentHub] hotkey %@ registered: %@", companion.hotKeyPreset.label, model.hotKeyRegistered ? "yes" : "no (taken by another app?)")
 
         // Load local files immediately and boot the Hub daemon silently in the background.
         // Do NOT auto-open Studio window on launch — stay resident in menubar & Dock.
         Task { await model.refresh() }
         Task {
             _ = await daemon.ensureRunning()
+            model.setBaseURL(daemon.activeBaseURL)
             await model.refreshHubState()
+            await companion.refreshAll()
+            model.startEventStream()
             scheduleHubPolling()
         }
         scheduleHubPolling()
@@ -63,6 +97,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
     func applicationWillTerminate(_ notification: Notification) {
         hubPollTimer?.invalidate()
         hubPollTimer = nil
+        model.stopEventStream()
+        petController?.teardown()
         if let keyMonitor {
             NSEvent.removeMonitor(keyMonitor)
             self.keyMonitor = nil
@@ -108,6 +144,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         winMenu.addItem(withTitle: "最小化", action: #selector(NSWindow.performMiniaturize(_:)), keyEquivalent: "m")
         winMenu.addItem(.separator())
         winMenu.addItem(withTitle: "打开工作台窗口", action: #selector(showStudioAction), keyEquivalent: "o")
+        winMenu.addItem(withTitle: "显示/隐藏桌面精灵", action: #selector(togglePetAction), keyEquivalent: "")
         winMenu.addItem(withTitle: "刷新", action: #selector(refreshAction), keyEquivalent: "r")
         winItem.submenu = winMenu
         mainMenu.addItem(winItem)
@@ -129,6 +166,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
             if self.popover.isShown {
                 self.closePopover()
+                return nil
+            }
+            if isEscape && (self.petController?.isCompanionVisible == true) {
+                self.petController?.hideCompanion(animated: true, force: true)
+                return nil
+            }
+            if isEscape && self.model.petBubble != nil {
+                self.model.dismissPetBubble()
                 return nil
             }
             if self.studio.isVisible && self.studio.isKeyWindow {
@@ -264,12 +309,66 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let menu = NSMenu()
         menu.addItem(withTitle: "打开工作台窗口", action: #selector(showStudioAction), keyEquivalent: "o")
         menu.addItem(withTitle: "打开快捷浮层", action: #selector(showPopoverAction), keyEquivalent: "")
+        menu.addItem(withTitle: model.petEnabled ? "隐藏桌面精灵" : "显示桌面精灵", action: #selector(togglePetAction), keyEquivalent: "")
         menu.addItem(withTitle: "刷新", action: #selector(refreshAction), keyEquivalent: "r")
         menu.addItem(.separator())
         menu.addItem(withTitle: "退出 Agent Hub", action: #selector(quitAction), keyEquivalent: "q")
         statusItem.menu = menu
         statusItem.button?.performClick(nil)
         statusItem.menu = nil
+    }
+
+    // MARK: Floating Singularity Pet & Companion
+
+    private func registerPrimaryHotKey(preset: HotKeyPreset) {
+        hotKey = nil
+        guard let spec = preset.keySpec else {
+            model.hotKeyRegistered = false
+            return
+        }
+        hotKey = HotKey(keyCode: spec.keyCode, modifiers: spec.modifiers) { [weak self] in
+            guard let self else { return }
+            if self.model.petEnabled {
+                self.petController?.toggleCompanion()
+            } else {
+                self.togglePopover(anchor: .statusItem)
+            }
+        }
+        model.hotKeyRegistered = (hotKey != nil)
+    }
+
+    private func configurePet() {
+        petController = PetWindowController(
+            model: model,
+            companion: companion,
+            onSingleClick: { [weak self] in self?.petController?.toggleCompanion() },
+            onDoubleClick: { [weak self] in
+                self?.closePopover()
+                self?.petController?.hideCompanion(animated: false, force: true)
+                self?.studio.show()
+            },
+            onOpenMonitor: { [weak self] in
+                self?.petController?.hideCompanion(animated: false, force: true)
+                self?.showPopover(anchor: .statusItem)
+            },
+            onOpenStudio: { [weak self] in
+                self?.closePopover()
+                self?.petController?.hideCompanion(animated: false, force: true)
+                self?.studio.show()
+            },
+            onRefresh: { [weak self] in self?.refreshAction() },
+            onQuit: { [weak self] in self?.quitAction() },
+            isPopoverShown: { [weak self] in self?.popover.isShown ?? false },
+            closePopoverIfOpen: { [weak self] in
+                guard let self, self.popover.isShown else { return false }
+                self.closePopover()
+                return true
+            }
+        )
+    }
+
+    @objc private func togglePetAction() {
+        model.setPetEnabled(!model.petEnabled)
     }
 
     // MARK: Popover
@@ -290,16 +389,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             ))
     }
 
-    private func togglePopover() {
+    private func togglePopover(anchor: PopoverAnchor = .statusItem) {
         if popover.isShown {
             closePopover()
-            if !studio.isVisible {
-                NSApp.hide(nil)
-            }
-        } else if studio.isVisible && studio.isKeyWindow {
+        } else if studio.isVisible && studio.isKeyWindow && anchor == .statusItem {
             studio.hide()
         } else {
-            showPopover()
+            showPopover(anchor: anchor)
         }
     }
 
@@ -309,7 +405,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
     }
 
-    @objc private func showPopoverAction() { showPopover() }
+    @objc private func showPopoverAction() { showPopover(anchor: .statusItem) }
 
     @objc private func showStudioAction() {
         closePopover()
@@ -326,11 +422,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         }
     }
 
-    private func showPopover() {
-        guard !popover.isShown, let button = statusItem.button else { return }
+    private func showPopover(anchor: PopoverAnchor = .statusItem) {
+        guard !popover.isShown else { return }
+        if let front = NSWorkspace.shared.frontmostApplication,
+           front.bundleIdentifier != Bundle.main.bundleIdentifier {
+            previousFrontmostApp = front
+        }
+        model.dismissPetBubble()
+
+        let resolvedTarget: (view: NSView, rect: NSRect, edge: NSRectEdge)?
+        if anchor == .pet, model.petEnabled, let petAnchor = petController?.popoverAnchor() {
+            resolvedTarget = petAnchor
+        } else if let button = statusItem.button {
+            resolvedTarget = (button, button.bounds, .minY)
+        } else {
+            resolvedTarget = nil
+        }
+        guard let target = resolvedTarget else { return }
+
         NSApp.activate(ignoringOtherApps: true)
-        popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        popover.show(relativeTo: target.rect, of: target.view, preferredEdge: target.edge)
         popover.contentViewController?.view.window?.makeKey()
+    }
+
+    func popoverDidClose(_ notification: Notification) {
+        petController?.popoverDidClose()
+        if !studio.isVisible, let prev = previousFrontmostApp, !prev.isTerminated {
+            prev.activate()
+        }
+        previousFrontmostApp = nil
     }
 
     @objc private func refreshAction() {
@@ -346,16 +466,29 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         Task { await model.refreshAll() }
     }
 
-    // MARK: Background Hub Polling (5s active / 30s idle)
+    // MARK: Background Hub Polling (5s active / 60s idle with SSE / 30s fallback)
 
     private func scheduleHubPolling() {
-        let targetInterval: TimeInterval = model.activeRunsCount > 0 ? 5.0 : 30.0
+        let targetInterval: TimeInterval
+        if model.activeRunsCount > 0 {
+            targetInterval = 5.0
+        } else if model.sseConnected {
+            targetInterval = 60.0
+        } else {
+            targetInterval = 30.0
+        }
         guard targetInterval != currentPollInterval || hubPollTimer == nil else { return }
         currentPollInterval = targetInterval
         hubPollTimer?.invalidate()
         hubPollTimer = Timer.scheduledTimer(withTimeInterval: targetInterval, repeats: true) { [weak self] _ in
             Task { @MainActor in
                 guard let self else { return }
+                if !self.model.hubConnected {
+                    if await self.daemon.ensureAliveIfDisconnected() {
+                        self.model.setBaseURL(self.daemon.activeBaseURL)
+                        self.model.startEventStream()
+                    }
+                }
                 await self.model.refreshHubState()
                 self.scheduleHubPolling()
             }
@@ -403,6 +536,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
             .sink { [weak self] _, _ in self?.updateStatusItemDisplay() }
             .store(in: &cancellables)
 
+        model.$sseConnected
+            .receive(on: RunLoop.main)
+            .sink { [weak self] _ in self?.scheduleHubPolling() }
+            .store(in: &cancellables)
+
         model.$pendingNotificationAlert
             .receive(on: RunLoop.main)
             .sink { [weak self] alert in
@@ -428,6 +566,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
 
     private func deliverWatchdogNotification(_ alert: HubWatchdogTopAlertDTO) {
         guard notificationsEnabled, Bundle.main.bundleURL.pathExtension == "app" else { return }
+        // Default single-channel routing: avoid duplicate banner when floating pet bubble handles it.
+        if model.petEnabled && model.petNotificationChannel == .petBubbleOnly {
+            return
+        }
         let content = UNMutableNotificationContent()
         let isRed = alert.alert_level == "red"
         let tokK = Int((alert.context_tokens ?? 0) / 1000)
@@ -439,6 +581,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, NSPopoverDelegate, UNU
         let ho = (alert.handoff_ready == true) ? "交接单已备好，点击打开指挥舱一键交接" : "后台正在准备增量交接单"
         content.body = "\(reason)。\(ho)"
         content.sound = .default
+        content.userInfo = ["conversation_id": alert.conversation_id, "level": alert.alert_level ?? "yellow"]
 
         let req = UNNotificationRequest(
             identifier: "agenthub.wd.\(alert.conversation_id).\(alert.alert_level ?? "y")",

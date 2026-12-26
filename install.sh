@@ -25,9 +25,12 @@ if [ ! -d "$HUB_HOME/hub" ]; then
   HUB_HOME="${AGENTHUB_HOME:-$HOME/.agenthub}"
 fi
 
-# Prefer AGENTHUB_PYTHON, then newest uv-managed Python 3.x, then Homebrew/system python3.
+# Prefer bundled standalone Python, then AGENTHUB_PYTHON, then newest uv-managed Python 3.x, then Homebrew/system python3.
 PYTHON=""
-if [ -n "${AGENTHUB_PYTHON:-}" ] && [ -x "$AGENTHUB_PYTHON" ]; then
+if [ -x "$HUB_HOME/python/bin/python3" ]; then
+  PYTHON="$HUB_HOME/python/bin/python3"
+fi
+if [ -z "$PYTHON" ] && [ -n "${AGENTHUB_PYTHON:-}" ] && [ -x "$AGENTHUB_PYTHON" ]; then
   PYTHON="$AGENTHUB_PYTHON"
 fi
 if [ -z "$PYTHON" ] && [ -d "$HOME/.local/share/uv/python" ]; then

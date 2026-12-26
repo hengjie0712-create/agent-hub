@@ -38,9 +38,11 @@ enum StatusJSON {
     }
 
     struct UsageDTO: Encodable, Sendable {
+        let fiveHour: TotalsDTO
         let today: TotalsDTO
         let week: TotalsDTO
         let month: TotalsDTO
+        let calendarMonth: TotalsDTO
         let all: TotalsDTO
         let lastUsed: String?
         let windows: [QuotaWindowDTO]
@@ -175,9 +177,11 @@ enum StatusJSON {
             )
         }
         let usageDTO = UsageDTO(
+            fiveHour: TotalsDTO(usageReport.fiveHour),
             today: TotalsDTO(usageReport.today),
             week: TotalsDTO(usageReport.week),
             month: TotalsDTO(usageReport.month),
+            calendarMonth: TotalsDTO(usageReport.calendarMonth),
             all: TotalsDTO(usageReport.all),
             lastUsed: usageReport.lastUsed.map { formatter.string(from: $0) },
             windows: usageReport.windows.map {

@@ -19,15 +19,30 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Set
 
 from . import AGENT_META, AGENT_ORDER, DEFAULT_HOST, DEFAULT_PORT, VERSION, data_dir, get_agent_meta, get_agent_order, providers
-from .adapters import get_agent_models_info, normalize_model_spec
-from .db import clear_cooldown, get_run, init_db, list_budgets, list_runs, list_worktrees, read_events_since, update_budget, update_watchdog_config
+from .adapters import get_agent_models_info, merge_model_spec_update, normalize_model_spec
+from .companion import (
+    delete_thread as delete_companion_thread,
+    get_companion_config,
+    get_thread as get_companion_thread,
+    list_threads as list_companion_threads,
+    pick_economy_target,
+    send_message as send_companion_message,
+    update_companion_config,
+)
+from .db import clear_cooldown, get_run, init_db, list_budgets, list_runs, list_worktrees, read_events_since, set_project_pinned, update_budget, update_watchdog_config
 from .events import start_db_tailer, subscribe, unsubscribe
 from .handoff import compress_session, enqueue_compression, launch_handoff_to_antigravity, read_handoff_bundle
+from .logging_util import collect_diagnostics, export_diagnostics_file, get_logger
 from .longrun import pause_run, resume_run, steer_run
-from .orchestrator import cancel_run, quick_ping, start_followup, start_run
-from .telemetry import compute_agent_quota, get_models_overview, get_overview
+from .memory import clear_all_memories, delete_memory, index_all_memories, memory_stats, search_memories
+from .orchestrator import cancel_run, quick_ping, retry_missing_run, start_followup, start_run
+from .proactive import act_on_insight, generate_proactive_insights, list_insights, start_proactive_scheduler
+from .projects import browse_directory_osascript, discover_project_directories
+from .telemetry import compute_agent_quota, compute_effective_tokens, get_models_overview, get_overview, _resolve_weights, _parse_iso_utc, _calibration_window_duration_sec
 from .watchdog import link_session_parent, list_watchdog_payload, mute_session, poll_once, start_watchdog
-from .worktree import discard_worktree, get_worktree_diff, merge_worktree, prune_worktrees
+from .worktree import discard_worktree, get_worktree_diff, merge_worktree, prune_worktrees, verify_worktree
+
+_LOG = get_logger("server")
 
 _WEB_DIR = Path(__file__).resolve().parent / "web"
 _WEB_INDEX = _WEB_DIR / "index.html"
@@ -68,7 +83,128 @@ def _compute_quota_snapshot(agent_id: str, budget: Dict[str, Any]) -> Dict[str, 
                 break
     except Exception:
         pass
-    return compute_agent_quota(agent_id, usage, windows, budget)
+    from . import quota_signals
+    sig = quota_signals.collect_local_quota_signals(agent_id, usage=usage)
+    return compute_agent_quota(agent_id, usage, windows, budget, signals=sig)
+
+
+def apply_quota_calibration(agent_id: str, payload: Dict[str, Any]) -> Dict[str, Any]:
+    """Shared helper for HTTP POST /api/budgets/<id>/calibrate and MCP calibrate_quota."""
+    from datetime import datetime, timezone
+    from .telemetry import PLAN_QUOTA_PRESETS
+
+    if payload.get("clear"):
+        updated = update_budget(agent_id, calibration={})
+        return {"ok": True, "budget": updated, "quota": _compute_quota_snapshot(agent_id, updated)}
+
+    cur_budget = (list_budgets().get(agent_id) or {})
+    usage: Dict[str, Any] = {}
+    try:
+        ov = get_overview(force=False)
+        for a in ov.get("agents") or []:
+            if a.get("id") == agent_id:
+                usage = a.get("usage") or {}
+                break
+    except Exception:
+        pass
+
+    presets_map = providers.get_quota_presets_map()
+    presets = presets_map.get(agent_id, PLAN_QUOTA_PRESETS.get(agent_id, []))
+    selected_id = str(cur_budget.get("quota_preset") or "").strip()
+    matched_preset = next((p for p in presets if p["id"] == selected_id), None)
+    if matched_preset is None and presets:
+        matched_preset = next((p for p in presets if p.get("default")), presets[0])
+
+    is_credit = agent_id in ("workbuddy", "qoder")
+    mode = str(payload.get("mode") or ("credits" if is_credit else "percent")).strip().lower()
+    if mode not in ("credits", "percent"):
+        raise ValueError(f"不支持的校准模式: {mode}")
+
+    now_utc = datetime.now(timezone.utc)
+    now_iso = now_utc.isoformat(timespec="seconds").replace("+00:00", "Z")
+    reset_at_raw = str(payload.get("reset_at") or "").strip()
+    reset_at: Optional[str] = None
+    if reset_at_raw:
+        dt = _parse_iso_utc(reset_at_raw)
+        if dt is not None:
+            reset_at = dt.isoformat(timespec="seconds").replace("+00:00", "Z")
+
+    all_b = usage.get("all") or {}
+    if mode == "credits":
+        if payload.get("remaining") is None:
+            raise ValueError("积分校准必须提供 remaining")
+        rem_val = max(0.0, float(payload["remaining"]))
+        lim_raw = payload.get("limit")
+        preset_lim = float((matched_preset or {}).get("limit") or 0.0)
+        lim_val = float(lim_raw) if (lim_raw is not None and float(lim_raw) > 0) else preset_lim
+        if lim_val < rem_val:
+            lim_val = rem_val
+        cal_obj: Dict[str, Any] = {
+            "mode": "credits",
+            "anchor_at": now_iso,
+            "anchor_remaining": round(rem_val, 2),
+            "anchor_limit": round(lim_val, 2),
+            "baseline_all_credits": round(float(all_b.get("credits") or 0.0), 4),
+            "reset_at": reset_at,
+        }
+    else:
+        if payload.get("remaining_percent") is None:
+            raise ValueError("比例校准必须提供 remaining_percent (0-100)")
+        rem_pct = max(0.0, min(100.0, float(payload["remaining_percent"])))
+        win_name = str(payload.get("window") or "fiveHour").strip()
+        if win_name not in ("fiveHour", "day", "week", "month"):
+            win_name = "fiveHour"
+        weights = _resolve_weights(matched_preset)
+        all_eff = compute_effective_tokens(all_b, weights)
+        preset_cap = float(
+            (matched_preset or {}).get("five_hour_limit")
+            if win_name == "fiveHour"
+            else (matched_preset or {}).get("limit")
+            or 50_000_000.0
+        )
+
+        # Implied capacity auto-learning when recalibrating inside the same active window
+        learned_cap = 0.0
+        prev_cal = cur_budget.get("calibration") if isinstance(cur_budget.get("calibration"), dict) else {}
+        if prev_cal.get("mode") == "percent" and prev_cal.get("window") == win_name:
+            prev_dt = _parse_iso_utc(prev_cal.get("anchor_at"))
+            win_dur = _calibration_window_duration_sec(win_name)
+            if prev_dt is not None and (now_utc - prev_dt).total_seconds() < win_dur:
+                prev_rem = float(prev_cal.get("anchor_remaining") or 0.0)
+                prev_eff = float(prev_cal.get("baseline_all_effective") or 0.0)
+                delta_eff = all_eff - prev_eff
+                delta_rem = prev_rem - rem_pct
+                if delta_rem >= 10.0 and delta_eff >= 500_000.0:
+                    implied = delta_eff / (delta_rem / 100.0)
+                    lo = preset_cap * 0.2 if preset_cap > 0 else 1_000_000.0
+                    hi = preset_cap * 5.0 if preset_cap > 0 else 5_000_000_000.0
+                    learned_cap = round(max(lo, min(hi, implied)), 0)
+                elif float(prev_cal.get("learned_window_capacity") or 0.0) > 0:
+                    learned_cap = float(prev_cal["learned_window_capacity"])
+
+        cal_obj = {
+            "mode": "percent",
+            "window": win_name,
+            "anchor_at": now_iso,
+            "anchor_remaining": round(rem_pct, 1),
+            "baseline_all_effective": round(all_eff, 2),
+            "baseline_all_calls": int(all_b.get("calls") or 0),
+            "reset_at": reset_at,
+        }
+        if learned_cap > 0:
+            cal_obj["learned_window_capacity"] = learned_cap
+
+    updated = update_budget(agent_id, calibration=cal_obj)
+    # Valid non-zero calibration means quota is available again — lift stale cooldown
+    cal_positive = (
+        (mode == "credits" and float(cal_obj.get("anchor_remaining") or 0.0) > 0.0)
+        or (mode == "percent" and float(cal_obj.get("anchor_remaining") or 0.0) > 0.0)
+    )
+    if cal_positive and cur_budget.get("cooldown_until"):
+        clear_cooldown(agent_id)
+        updated = list_budgets().get(agent_id) or updated
+    quota_info = _compute_quota_snapshot(agent_id, updated)
+    return {"ok": True, "budget": updated, "quota": quota_info}
 
 
 def _format_sse_frame(evt: Dict[str, Any]) -> bytes:
@@ -265,6 +401,47 @@ def _is_localhost_host(host_header: str) -> bool:
     return hostname in ("127.0.0.1", "localhost", "[::1]")
 
 
+def runtime_info_path() -> Path:
+    return data_dir() / "runtime.json"
+
+
+def _write_runtime_info(host: str, port: int) -> None:
+    p = runtime_info_path()
+    payload = {
+        "service": "agent-hub",
+        "version": VERSION,
+        "pid": os.getpid(),
+        "host": str(host),
+        "port": int(port),
+        "started_at": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime()),
+    }
+    p.parent.mkdir(parents=True, exist_ok=True)
+    fd, tmp_path = tempfile.mkstemp(prefix=".rt_", dir=str(p.parent))
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
+            fh.write(json.dumps(payload, ensure_ascii=False, indent=2) + "\n")
+        os.chmod(tmp_path, 0o600)
+        os.replace(tmp_path, str(p))
+    except Exception as exc:
+        _LOG.warning("failed writing runtime.json: %s", exc)
+        if os.path.exists(tmp_path):
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
+
+
+def _cleanup_runtime_info() -> None:
+    p = runtime_info_path()
+    try:
+        if p.is_file():
+            data = json.loads(p.read_text(encoding="utf-8", errors="replace"))
+            if isinstance(data, dict) and int(data.get("pid") or -1) == os.getpid():
+                p.unlink()
+    except Exception:
+        pass
+
+
 class HubHTTPServer(ThreadingHTTPServer):
     allow_reuse_address = True
     daemon_threads = True
@@ -275,6 +452,8 @@ class HubHTTPServer(ThreadingHTTPServer):
         self._sse_queues: Set["queue.Queue[Any]"] = set()
         super().__init__(server_address, RequestHandlerClass)
         get_or_create_auth_token()
+        _write_runtime_info(self.server_address[0], int(self.server_address[1]))
+        _LOG.info("HubHTTPServer started on %s:%s (v%s)", self.server_address[0], self.server_address[1], VERSION)
         self._event_tailer_ready = threading.Event()
         self._event_tailer = start_db_tailer(
             stop_event=self._sse_stop,
@@ -283,8 +462,10 @@ class HubHTTPServer(ThreadingHTTPServer):
         )
         self._event_tailer_ready.wait(timeout=2.0)
         self._watchdog_thread = None
+        self._proactive_thread = None
         if os.environ.get("AGENTHUB_DISABLE_WATCHDOG") != "1":
             self._watchdog_thread = start_watchdog(stop_event=self._sse_stop)
+            self._proactive_thread = start_proactive_scheduler(stop_event=self._sse_stop)
 
     def register_sse_queue(self, q: "queue.Queue[Any]") -> None:
         with self._sse_lock:
@@ -317,6 +498,7 @@ class HubHTTPServer(ThreadingHTTPServer):
 
     def server_close(self) -> None:
         self._wake_sse_clients()
+        _cleanup_runtime_info()
         super().server_close()
 
 
@@ -550,7 +732,68 @@ class HubHandler(BaseHTTPRequestHandler):
             return
 
         if path == "/api/health":
-            self._send_json({"ok": True, "version": VERSION})
+            self._send_json({
+                "ok": True,
+                "service": "agent-hub",
+                "version": VERSION,
+                "pid": os.getpid(),
+                "port": int(self.server.server_address[1]),
+            })
+            return
+
+        if path == "/api/diagnostics":
+            if not self._require_auth():
+                return
+            self._send_json(collect_diagnostics())
+            return
+
+        if path == "/api/companion/config":
+            if not self._require_auth():
+                return
+            self._send_json({"ok": True, "config": get_companion_config()})
+            return
+
+        if path == "/api/companion/economy_preview":
+            if not self._require_auth():
+                return
+            self._send_json({"ok": True, "economy": pick_economy_target()})
+            return
+
+        if path == "/api/companion/threads":
+            if not self._require_auth():
+                return
+            limit = _safe_int(qs.get("limit", ["30"])[0], default=30, minimum=1, maximum=100)
+            self._send_json({"ok": True, "threads": list_companion_threads(limit=limit)})
+            return
+
+        if path.startswith("/api/companion/threads/"):
+            if not self._require_auth():
+                return
+            tid = urllib.parse.unquote(path[len("/api/companion/threads/") :]).strip("/")
+            th = get_companion_thread(tid)
+            if not th:
+                self._send_json({"error": "未找到对话记录"}, status=404)
+                return
+            self._send_json({"ok": True, "thread": th})
+            return
+
+        if path == "/api/memory/list":
+            if not self._require_auth():
+                return
+            q = (qs.get("q", [""])[0] or "").strip()
+            ag = (qs.get("agent", [None])[0] or None)
+            proj = (qs.get("project", [None])[0] or None)
+            limit = _safe_int(qs.get("limit", ["20"])[0], default=20, minimum=1, maximum=100)
+            items = search_memories(q, agent=ag, project=proj, limit=limit)
+            self._send_json({"ok": True, "items": items, "stats": memory_stats()})
+            return
+
+        if path == "/api/proactive/insights":
+            if not self._require_auth():
+                return
+            limit = _safe_int(qs.get("limit", ["30"])[0], default=30, minimum=1, maximum=100)
+            incl_dis = (qs.get("include_dismissed", ["0"])[0] or "0").lower() in ("1", "true", "yes")
+            self._send_json({"ok": True, **list_insights(limit=limit, include_dismissed=incl_dis)})
             return
 
         if path == "/api/events":
@@ -607,6 +850,12 @@ class HubHandler(BaseHTTPRequestHandler):
             if not self._require_auth():
                 return
             self._send_json(get_models_overview())
+            return
+
+        if path == "/api/projects":
+            if not self._require_auth():
+                return
+            self._send_json(discover_project_directories())
             return
 
         if path == "/api/watchdog/sessions":
@@ -750,12 +999,42 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_json(res, status=(200 if res.get("ok") else 400))
                 return
 
+            if path == "/api/projects/pin":
+                raw_path = str(body.get("path") or "").strip()
+                if not raw_path:
+                    self._send_json({"error": "请提供项目目录 path"}, status=400)
+                    return
+                pinned = bool(body.get("pinned", True))
+                resolved = str(Path(raw_path).expanduser().resolve()).rstrip("/") or "/"
+                if pinned and not os.path.isdir(resolved):
+                    self._send_json({"error": f"目录不存在：{resolved}"}, status=400)
+                    return
+                set_project_pinned(resolved, pinned, name=(body.get("name") or None))
+                self._send_json({"ok": True, **discover_project_directories()})
+                return
+
+            if path == "/api/projects/browse":
+                res = browse_directory_osascript(body.get("initial_path") or None)
+                self._send_json(res, status=(200 if (res.get("ok") or res.get("cancelled")) else 500))
+                return
+
             if path == "/api/worktrees/prune":
                 res = prune_worktrees(
                     project_path=body.get("project_path") or None,
                     dry_run=bool(body.get("dry_run", False)),
                 )
                 self._send_json(res)
+                return
+
+            if path.startswith("/api/worktrees/") and path.endswith("/verify"):
+                wt_id = urllib.parse.unquote(path[len("/api/worktrees/") : -len("/verify")]).strip("/")
+                res = verify_worktree(
+                    wt_id,
+                    verify_cmd=(str(body["verify_cmd"]) if body.get("verify_cmd") is not None else None),
+                    verify_agent=(str(body["verify_agent"]) if body.get("verify_agent") is not None else None),
+                    timeout_sec=_safe_int(body.get("timeout_sec"), default=180, minimum=15, maximum=1800),
+                )
+                self._send_json(res, status=(200 if res.get("ok") else 422 if res.get("verification") else 400))
                 return
 
             if path.startswith("/api/worktrees/") and path.endswith("/merge"):
@@ -765,8 +1044,12 @@ class HubHandler(BaseHTTPRequestHandler):
                     strategy=str(body.get("strategy") or "merge"),
                     commit_message=body.get("commit_message") or None,
                     cleanup=bool(body.get("cleanup", True)),
+                    verify_cmd=(str(body["verify_cmd"]) if body.get("verify_cmd") is not None else None),
+                    verify_agent=(str(body["verify_agent"]) if body.get("verify_agent") is not None else None),
+                    require_verified=bool(body.get("require_verified", False)),
                 )
-                self._send_json(res, status=(200 if res.get("ok") else 409 if res.get("conflict") else 400))
+                status_code = 200 if res.get("ok") else (409 if res.get("conflict") else (422 if res.get("verification_failed") else 400))
+                self._send_json(res, status=status_code)
                 return
 
             if path.startswith("/api/worktrees/") and path.endswith("/discard"):
@@ -784,24 +1067,39 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_json({"ok": True})
                 return
 
+            if path.startswith("/api/budgets/") and path.endswith("/calibrate"):
+                aid = urllib.parse.unquote(path[len("/api/budgets/") : -len("/calibrate")]).strip("/")
+                if aid not in get_agent_meta():
+                    self._send_json({"error": "无效的 agent_id"}, status=400)
+                    return
+                try:
+                    res = apply_quota_calibration(aid, body)
+                except (ValueError, TypeError) as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=400)
+                    return
+                self._send_json(res)
+                return
+
             if path.startswith("/api/budgets/"):
                 aid = urllib.parse.unquote(path[len("/api/budgets/") :]).strip("/")
                 if aid not in get_agent_meta():
                     self._send_json({"error": "无效的 agent_id"}, status=400)
                     return
 
-                has_model_update = any(k in body for k in ("default_model", "model", "effort"))
+                has_model_update = any(k in body for k in ("default_model", "model", "effort", "advisor"))
                 normalized_model = None
                 if has_model_update:
-                    effort = body.get("effort")
-                    if "default_model" in body and body.get("default_model") is not None:
-                        raw_spec = str(body.get("default_model"))
-                    elif "model" in body and body.get("model") is not None:
-                        raw_spec = str(body.get("model"))
-                    else:
-                        cur = (list_budgets().get(aid) or {}).get("default_model") or ""
-                        raw_spec = get_agent_models_info(aid, cur).get("currentModel") or ""
-                    normalized_model = normalize_model_spec(aid, raw_spec, effort=effort)
+                    cur_default = str((list_budgets().get(aid) or {}).get("default_model") or "")
+                    has_adv = "advisor" in body and body.get("advisor") is not None
+                    normalized_model = merge_model_spec_update(
+                        aid,
+                        cur_default,
+                        default_model=str(body["default_model"]) if ("default_model" in body and body.get("default_model") is not None) else None,
+                        model=str(body["model"]) if ("model" in body and body.get("model") is not None) else None,
+                        effort=str(body["effort"]) if ("effort" in body and body.get("effort") is not None) else None,
+                        advisor=str(body["advisor"]) if has_adv else None,
+                        has_advisor=has_adv,
+                    )
 
                 kwargs: Dict[str, Any] = {}
                 for field in ("daily_token_limit", "weekly_token_limit", "monthly_credit_limit", "role_hint", "system_prompt", "enabled"):
@@ -809,8 +1107,16 @@ class HubHandler(BaseHTTPRequestHandler):
                         kwargs[field] = body.get(field)
                 if "dormant" in body and body.get("dormant") is not None:
                     kwargs["dormant"] = bool(body.get("dormant"))
+                if "priority_dispatch" in body and body.get("priority_dispatch") is not None:
+                    kwargs["priority_dispatch"] = bool(body.get("priority_dispatch"))
                 if "quota_preset" in body and body.get("quota_preset") is not None:
-                    kwargs["quota_preset"] = str(body.get("quota_preset")).strip()
+                    preset_val = str(body.get("quota_preset")).strip()
+                    kwargs["quota_preset"] = preset_val
+                    # Pure preset switch clears stale custom limits so the selected preset takes effect immediately
+                    if preset_val and set(body.keys()) == {"quota_preset"}:
+                        kwargs["daily_token_limit"] = 0
+                        kwargs["weekly_token_limit"] = 0
+                        kwargs["monthly_credit_limit"] = 0
                 if normalized_model is not None:
                     kwargs["default_model"] = normalized_model
 
@@ -861,6 +1167,21 @@ class HubHandler(BaseHTTPRequestHandler):
                 )
                 max_rounds_cap = 100 if exec_profile == "loop" else 3
                 req_rounds = body.get("max_rounds") if body.get("max_rounds") is not None else body.get("rounds")
+                timeout_preset = str(body.get("timeout_preset") or "auto").strip().lower()
+                if timeout_preset not in ("auto", "fast", "relaxed"):
+                    timeout_preset = "auto"
+                exp_idle = (
+                    _safe_int(body.get("idle_timeout_sec"), default=600, minimum=15, maximum=3600)
+                    if body.get("idle_timeout_sec") is not None
+                    else (600 if exec_profile in ("long", "loop") else None)
+                )
+                exp_max = (
+                    _safe_int(body.get("max_timeout_sec"), default=7200, minimum=30, maximum=43200)
+                    if body.get("max_timeout_sec") is not None
+                    else (7200 if exec_profile in ("long", "loop") else None)
+                )
+                default_enforce_prio = not bool(agents)
+                enforce_prio = bool(body["enforce_priority"]) if "enforce_priority" in body and body.get("enforce_priority") is not None else default_enforce_prio
                 run_kwargs: Dict[str, Any] = {
                     "kind": kind,
                     "title": str(body.get("title") or prompt[:42]),
@@ -873,21 +1194,36 @@ class HubHandler(BaseHTTPRequestHandler):
                     "files": files,
                     "avoid_zcode_financial": bool(body.get("avoid_zcode_financial", False)),
                     "auto_fallback": bool(body.get("auto_fallback", exec_profile == "standard")),
-                    "idle_timeout_sec": _safe_int(body.get("idle_timeout_sec"), default=(600 if exec_profile in ("long", "loop") else 75), minimum=15, maximum=3600),
-                    "max_timeout_sec": _safe_int(body.get("max_timeout_sec"), default=(7200 if exec_profile in ("long", "loop") else 300), minimum=30, maximum=43200),
+                    "idle_timeout_sec": exp_idle,
+                    "max_timeout_sec": exp_max,
+                    "timeout_preset": timeout_preset,
+                    "enforce_priority": enforce_prio,
                     "execution_profile": exec_profile,
                     "loop_interval_sec": _safe_int(body.get("loop_interval_sec"), default=15, minimum=0, maximum=3600),
                     "stop_marker": str(body.get("stop_marker") or "").strip(),
                     "min_quota_pct": max(0.0, min(float(body.get("min_quota_pct") if body.get("min_quota_pct") is not None else 10.0), 95.0)),
+                    "verify_cmd": str(body.get("verify_cmd") or "").strip() or None,
+                    "verify_agent": str(body.get("verify_agent") or "").strip().lower() or None,
                     "background": bool(body.get("background", True)),
                     "detach": bool(body.get("detach", exec_profile in ("long", "loop"))),
                 }
                 if exclude_agents is not None:
                     run_kwargs["exclude_agents"] = exclude_agents
+                if body.get("selection") in ("strict", "prefer", "auto"):
+                    run_kwargs["selection"] = str(body["selection"])
                 if "include_dormant" in body:
                     run_kwargs["include_dormant"] = bool(body.get("include_dormant", False))
                 run = start_run(**run_kwargs)
                 self._send_json({"ok": True, "run": run}, status=201)
+                return
+
+            if path.startswith("/api/runs/") and path.endswith("/retry-missing"):
+                rid = urllib.parse.unquote(path[len("/api/runs/") : -len("/retry-missing")]).strip("/")
+                try:
+                    res = retry_missing_run(rid, background=bool(body.get("background", True)))
+                    self._send_json(res, status=200)
+                except ValueError as exc:
+                    self._send_json({"ok": False, "error": str(exc)}, status=404)
                 return
 
             if path.startswith("/api/runs/") and path.endswith("/followup"):
@@ -927,6 +1263,65 @@ class HubHandler(BaseHTTPRequestHandler):
                 self._send_json(res, status=(200 if res.get("ok") else 400))
                 return
 
+            if path == "/api/daemon/shutdown":
+                self._send_json({"ok": True, "stopping": True})
+                threading.Thread(
+                    target=lambda srv=self.server: (time.sleep(0.1), srv.shutdown()),
+                    daemon=True,
+                ).start()
+                return
+
+            if path == "/api/diagnostics/export":
+                self._send_json(export_diagnostics_file())
+                return
+
+            if path == "/api/companion/config":
+                updated_cfg = update_companion_config(**body)
+                self._send_json({"ok": True, "config": updated_cfg, "economy": pick_economy_target(updated_cfg)})
+                return
+
+            if path == "/api/companion/send":
+                res = send_companion_message(
+                    str(body.get("message") or ""),
+                    thread_id=body.get("thread_id") or None,
+                    mode=str(body.get("mode") or "auto"),
+                    routing_mode=body.get("routing_mode") or None,
+                    agent_id=body.get("agent_id") or None,
+                    model_spec=body.get("model_spec"),
+                    project_path=body.get("project_path") or None,
+                    max_rounds=_safe_int(body.get("max_rounds"), default=5, minimum=1, maximum=20),
+                    ignore_budget=bool(body.get("ignore_budget", False)),
+                    sync=bool(body.get("sync", False)),
+                )
+                code = 200 if res.get("ok") else (429 if res.get("budget_exceeded") else 400)
+                self._send_json(res, status=code)
+                return
+
+            if path == "/api/memory/index":
+                res = index_all_memories(
+                    limit_per_agent=_safe_int(body.get("limit_per_agent"), default=25, minimum=1, maximum=100),
+                    force=bool(body.get("force", False)),
+                )
+                self._send_json(res)
+                return
+
+            if path == "/api/memory/clear":
+                self._send_json(clear_all_memories())
+                return
+
+            if path == "/api/proactive/run":
+                use_llm = bool(body.get("use_llm", True))
+                res = generate_proactive_insights(manual=True, use_llm=use_llm)
+                self._send_json(res)
+                return
+
+            if path.startswith("/api/proactive/insights/") and path.endswith("/action"):
+                iid = urllib.parse.unquote(path[len("/api/proactive/insights/") : -len("/action")]).strip("/")
+                action = str(body.get("action") or "").strip()
+                res = act_on_insight(iid, action)
+                self._send_json(res, status=(200 if res.get("ok") else 400))
+                return
+
             if path.startswith("/api/runs/") and path.endswith("/cancel"):
                 rid = urllib.parse.unquote(path[len("/api/runs/") : -len("/cancel")]).strip("/")
                 self._send_json(cancel_run(rid))
@@ -934,13 +1329,54 @@ class HubHandler(BaseHTTPRequestHandler):
 
             self._send_json({"error": "Not found"}, status=404)
         except Exception as exc:
+            _LOG.warning("POST %s failed: %s", path, exc)
+            self._send_json({"error": str(exc)}, status=500)
+
+    def do_DELETE(self) -> None:
+        if not self._check_localhost_and_origin():
+            return
+        if not self._require_auth():
+            return
+        parsed = urllib.parse.urlparse(self.path)
+        path = parsed.path
+        try:
+            if path.startswith("/api/companion/threads/"):
+                tid = urllib.parse.unquote(path[len("/api/companion/threads/") :]).strip("/")
+                res = delete_companion_thread(tid)
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            if path.startswith("/api/memory/"):
+                mid = urllib.parse.unquote(path[len("/api/memory/") :]).strip("/")
+                res = delete_memory(mid)
+                self._send_json(res, status=(200 if res.get("ok") else 404))
+                return
+            self._send_json({"error": "Not found"}, status=404)
+        except Exception as exc:
+            _LOG.warning("DELETE %s failed: %s", path, exc)
             self._send_json({"error": str(exc)}, status=500)
 
 
 def run_server(host: str = DEFAULT_HOST, port: int = DEFAULT_PORT) -> None:
     init_db()
-    server = HubHTTPServer((host, int(port)), HubHandler)
-    print(f"Agent Hub Studio listening on http://{host}:{port}", flush=True)
+    target_port = int(port)
+    allow_fallback = os.environ.get("AGENTHUB_ALLOW_PORT_FALLBACK") == "1"
+    server: Optional[HubHTTPServer] = None
+    try:
+        server = HubHTTPServer((host, target_port), HubHandler)
+    except OSError as exc:
+        if allow_fallback and target_port == DEFAULT_PORT:
+            for cand in range(target_port + 1, target_port + 21):
+                try:
+                    server = HubHTTPServer((host, cand), HubHandler)
+                    target_port = cand
+                    _LOG.warning("port %s busy, fell back to %s", port, cand)
+                    break
+                except OSError:
+                    continue
+        if server is None:
+            _LOG.error("failed to bind %s:%s: %s", host, port, exc)
+            raise
+    print(f"Agent Hub Studio listening on http://{host}:{target_port}", flush=True)
     try:
         server.serve_forever()
     except KeyboardInterrupt:

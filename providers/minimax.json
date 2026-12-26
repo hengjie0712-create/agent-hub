@@ -37,9 +37,10 @@
   "quota": {
     "type": "plan",
     "presets": [
-      {"id": "lite-3e", "label": "轻量 3.3亿/周", "unit": "tokens", "period": "week", "limit": 330000000},
-      {"id": "std-8e", "label": "标准 8.5亿/周", "unit": "tokens", "period": "week", "limit": 850000000, "default": true},
-      {"id": "pro-18e", "label": "Pro 18亿/周", "unit": "tokens", "period": "week", "limit": 1800000000}
+      {"id": "lite-3e", "label": "Starter 轻量 · 5h/周", "unit": "tokens", "period": "week", "limit": 70000000, "five_hour_limit": 10000000, "five_hour_calls": 450, "meter": "weighted_tokens"},
+      {"id": "std-8e", "label": "Plus 标准 · 5h/周", "unit": "tokens", "period": "week", "limit": 180000000, "five_hour_limit": 25000000, "five_hour_calls": 1200, "meter": "weighted_tokens", "default": true},
+      {"id": "pro-18e", "label": "Pro / Max · 5h/周", "unit": "tokens", "period": "week", "limit": 450000000, "five_hour_limit": 65000000, "five_hour_calls": 3000, "meter": "weighted_tokens"},
+      {"id": "ultra-40e", "label": "Ultra 旗舰 · 5h/周", "unit": "tokens", "period": "week", "limit": 1000000000, "five_hour_limit": 150000000, "five_hour_calls": 6000, "meter": "weighted_tokens"}
     ]
   },
   "usage": {
@@ -51,6 +52,8 @@
     }
   },
   "models": {
+    "supports_advisor": true,
+    "default_advisor": "minimax/MiniMax-M4",
     "source": "live_minimax",
     "default_model": "minimax/MiniMax-M4",
     "default_effort": "default",
@@ -68,6 +71,7 @@
     "base_args": ["exec", "--output-format", "stream-json"],
     "model_flag": "--model",
     "effort_flag": "--effort",
+    "advisor_flag": "--advisor",
     "cwd_flag": "--cwd",
     "readonly_args": ["--max-steps", "8", "--permission", "off"],
     "readonly_tools_args": [],

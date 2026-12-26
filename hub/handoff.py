@@ -121,6 +121,60 @@ def project_latest_index_path(project_id: str, workspace_path: str) -> Path:
     return handoff_root() / "by-project" / project_slug(project_id, workspace_path) / "LATEST.json"
 
 
+_RECENT_LAUNCH_TTL_SEC = 600
+
+
+def recent_launch_path() -> Path:
+    return handoff_root() / "LAST_LAUNCH.json"
+
+
+def _record_recent_handoff_launch(session: Dict[str, Any], handoff_path: str) -> Dict[str, Any]:
+    record: Dict[str, Any] = {
+        "conversation_id": str(session.get("conversation_id") or ""),
+        "title": str(session.get("title") or ""),
+        "project_id": str(session.get("project_id") or ""),
+        "project_name": str(session.get("project_name") or ""),
+        "workspace_path": str(session.get("workspace_path") or ""),
+        "handoff_path": str(handoff_path),
+        "launched_at": utc_now(),
+        "launched_ts": time.time(),
+    }
+    try:
+        _atomic_write_text(
+            recent_launch_path(),
+            json.dumps(record, ensure_ascii=False, indent=2) + "\n",
+        )
+    except Exception:
+        pass
+    return record
+
+
+def get_recent_handoff_launch(
+    *,
+    max_age_sec: int = _RECENT_LAUNCH_TTL_SEC,
+    now_ts: Optional[float] = None,
+) -> Optional[Dict[str, Any]]:
+    path = recent_launch_path()
+    if not path.is_file():
+        return None
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+        if not isinstance(data, dict):
+            return None
+        launched_ts = float(data.get("launched_ts") or 0)
+    except Exception:
+        return None
+    age_sec = (now_ts if now_ts is not None else time.time()) - launched_ts
+    if age_sec < 0:
+        age_sec = 0.0
+    if age_sec > max_age_sec:
+        return None
+    hp = str(data.get("handoff_path") or "")
+    if not hp or not Path(hp).is_file():
+        return None
+    return {**data, "age_sec": round(age_sec, 1)}
+
+
 def _atomic_write_text(path: Path, content: str, *, backup_prev: bool = False) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     if backup_prev and path.is_file():
@@ -667,6 +721,8 @@ def compress_session(
         session = get_watchdog_session(conv_id, db=db)
         if not session:
             return {"ok": False, "error": f"未找到监控会话: {conv_id}"}
+        if not manual and session.get("archived"):
+            return {"ok": True, "skipped": True, "reason": "archived", "conversation_id": conv_id}
 
         cfg = get_watchdog_config(db=db)
         tpath = Path(session["transcript_path"]) if session.get("transcript_path") else None
@@ -884,12 +940,22 @@ def launch_handoff_to_antigravity(conv_id: str, *, open_app: bool = True, copy_p
         except Exception:
             activated = False
 
+    _record_recent_handoff_launch(session, hp_str)
+    proj_name = str(session.get("project_name") or "").strip()
+    if proj_name:
+        tip = f"已复制交接指令并切到 Antigravity（目标项目：{proj_name}）；⌘N 新窗 → ⌘V 粘贴最稳（跨项目也精准），10 分钟内直接输入 /handoff 也会自动识别本次目标"
+    else:
+        tip = "已复制交接指令并切到 Antigravity；⌘N 新窗 → ⌘V 粘贴最稳，或 10 分钟内直接输入 /handoff"
+
     return {
         "ok": True,
         "conversation_id": conv_id,
+        "title": session.get("title") or "",
+        "project_name": proj_name,
+        "workspace_path": session.get("workspace_path") or "",
         "handoff_path": hp_str,
         "prompt": prompt,
         "copied": copied,
         "activated": activated,
-        "tip": "已复制交接指令并切到 Antigravity；按 ⌘N 新开窗口 → ⌘V 粘贴回车，或直接输入 /handoff",
+        "tip": tip,
     }

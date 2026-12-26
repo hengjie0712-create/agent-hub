@@ -126,31 +126,40 @@ public enum UsagePeriod: String, CaseIterable, Sendable, Identifiable {
 
 /// What one app recorded about its own usage, built from the model calls it kept on disk.
 public struct UsageReport: Sendable, Equatable {
+    public var fiveHour: TokenTotals
     public var today: TokenTotals
     public var week: TokenTotals
     public var month: TokenTotals
+    public var calendarMonth: TokenTotals
     public var all: TokenTotals
     public var lastUsed: Date?
     public var windows: [QuotaWindow]
     /// How the numbers were obtained, wherever that affects how they should be read.
     public var notes: [String]
 
-    /// `week` and `month` are rolling windows ending at `now`; `today` starts at local midnight.
+    /// `week` and `month` are rolling windows ending at `now`; `today` starts at local midnight;
+    /// `fiveHour` is a rolling 5-hour window; `calendarMonth` starts at the 1st of the local month.
     public init(events: [UsageEvent] = [], windows: [QuotaWindow] = [], notes: [String] = [], now: Date = Date()) {
+        let startOfFiveHours = now.addingTimeInterval(-5 * 3600)
         let startOfToday = Calendar.current.startOfDay(for: now)
         let startOfWeek = now.addingTimeInterval(-7 * 86400)
         let startOfMonth = now.addingTimeInterval(-30 * 86400)
+        let startOfCalendarMonth = Calendar.current.date(from: Calendar.current.dateComponents([.year, .month], from: now)) ?? startOfMonth
 
-        var today = TokenTotals(), week = TokenTotals(), month = TokenTotals(), all = TokenTotals()
+        var fiveHour = TokenTotals(), today = TokenTotals(), week = TokenTotals(), month = TokenTotals(), calendarMonth = TokenTotals(), all = TokenTotals()
         for event in events {
             all.add(event)
             if event.date >= startOfMonth { month.add(event) }
+            if event.date >= startOfCalendarMonth { calendarMonth.add(event) }
             if event.date >= startOfWeek { week.add(event) }
             if event.date >= startOfToday { today.add(event) }
+            if event.date >= startOfFiveHours { fiveHour.add(event) }
         }
+        self.fiveHour = fiveHour
         self.today = today
         self.week = week
         self.month = month
+        self.calendarMonth = calendarMonth
         self.all = all
         lastUsed = events.map(\.date).max()
         self.windows = windows

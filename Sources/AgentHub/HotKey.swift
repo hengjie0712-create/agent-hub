@@ -5,6 +5,8 @@ import Foundation
 final class HotKey {
     /// Carbon modifier mask for Option (⌥).
     static let option: UInt32 = 0x800
+    /// Carbon modifier mask for Shift (⇧).
+    static let shift: UInt32 = 0x200
     /// Virtual key code for Space.
     static let space: UInt32 = 49
 

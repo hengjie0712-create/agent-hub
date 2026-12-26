@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import sqlite3
 import subprocess
 import threading
@@ -11,11 +12,12 @@ import time
 import urllib.parse
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Tuple
+from typing import Any, Dict, List, Optional, Set, Tuple
 
 from . import events
 from .db import (
     archive_stale_watchdog_sessions,
+    archive_watchdog_sessions_by_ids,
     get_watchdog_config,
     get_watchdog_session,
     list_watchdog_sessions,
@@ -27,6 +29,7 @@ from .handoff import (
     build_handoff_prompt,
     detect_handoff_reference,
     enqueue_compression,
+    get_recent_handoff_launch,
     handoff_file_for,
     project_slug,
 )
@@ -47,6 +50,8 @@ _EPHEMERAL_LOCK = threading.Lock()
 _EPHEMERAL_STATE: Dict[str, Dict[str, Any]] = {}
 _APP_RUNNING_CACHE: Tuple[float, bool] = (0.0, False)
 _DEFAULT_LAST_POLL_TS = 0.0
+_PBTXT_QUOTED_RE = re.compile(r'"(?:\\.|[^"\\])*"')
+_PBTXT_ARCHIVED_RE = re.compile(r"(?:^|\s)archived\s*:\s*(?:true|1)(?=\s|$)", re.IGNORECASE)
 
 
 def antigravity_root() -> Path:
@@ -108,37 +113,95 @@ def _decode_workspace(workspace_uris_raw: Optional[str], project_id: str) -> Tup
     return ws_path, proj_name
 
 
-def _discover_conversations(
+def _load_antigravity_archived_ids(
+    root: Path,
+    conn: Optional[sqlite3.Connection] = None,
+) -> Set[str]:
+    """Loads archived conversation IDs from Antigravity annotations/*.pbtxt (authoritative) and SQLite fallbacks."""
+    seen_ann: Set[str] = set()
+    archived: Set[str] = set()
+    ann_dir = root / "annotations"
+    if ann_dir.is_dir():
+        try:
+            for p in ann_dir.glob("*.pbtxt"):
+                cid = p.stem.strip()
+                if not cid:
+                    continue
+                try:
+                    raw = p.read_text(encoding="utf-8", errors="replace")
+                except OSError:
+                    continue
+                seen_ann.add(cid)
+                stripped = _PBTXT_QUOTED_RE.sub('""', raw)
+                if _PBTXT_ARCHIVED_RE.search(stripped):
+                    archived.add(cid)
+        except OSError:
+            pass
+
+    if conn is not None:
+        try:
+            has_fts = conn.execute(
+                "SELECT 1 FROM sqlite_master WHERE type = 'table' AND name = 'conversations_fts' LIMIT 1"
+            ).fetchone()
+            if has_fts:
+                for row in conn.execute(
+                    "SELECT conversation_id FROM conversations_fts WHERE chunk_index = -1 AND archived = 1"
+                ).fetchall():
+                    cid = str(row[0] or "").strip()
+                    if cid and cid not in seen_ann:
+                        archived.add(cid)
+        except Exception:
+            pass
+        try:
+            cols = {
+                str(r[1]) for r in conn.execute("PRAGMA table_info(conversation_summaries)").fetchall()
+            }
+            if "archived" in cols:
+                for row in conn.execute(
+                    "SELECT conversation_id FROM conversation_summaries WHERE coalesce(archived, 0) != 0"
+                ).fetchall():
+                    cid = str(row[0] or "").strip()
+                    if cid:
+                        archived.add(cid)
+        except Exception:
+            pass
+    return archived
+
+
+def _inspect_conversations(
     root: Path,
     *,
     limit: int = _MAX_TRACKED_CONVS,
     archive_after_days: int = 3,
     now_dt: Optional[datetime] = None,
-) -> List[Dict[str, Any]]:
-    """Read-only query of Antigravity conversation_summaries.db for top-level non-killed active/recent sessions."""
+) -> Tuple[List[Dict[str, Any]], Set[str], Set[str], bool]:
+    """Read-only inspection of Antigravity conversation_summaries.db and annotations.
+
+    Returns (discovered_active, explicitly_inactive_ids, all_present_top_ids, db_readable).
+    """
     db_file = root / "conversation_summaries.db"
     if not db_file.is_file():
-        return []
+        return [], set(), set(), False
     uri = f"file:{urllib.parse.quote(str(db_file))}?mode=ro"
     conn: Optional[sqlite3.Connection] = None
+    archived_ids: Set[str] = set()
+    rows: List[sqlite3.Row] = []
     try:
         conn = sqlite3.connect(uri, uri=True, timeout=2.0)
         conn.row_factory = sqlite3.Row
+        archived_ids = _load_antigravity_archived_ids(root, conn)
         rows = conn.execute(
             """
             SELECT conversation_id, title, preview, step_count, last_modified_time,
-                   workspace_uris, project_id, status, not_fully_idle
+                   workspace_uris, project_id, status, not_fully_idle, killed
             FROM conversation_summaries
             WHERE coalesce(parent_conversation_id, '') = ''
               AND coalesce(nesting_depth, 0) = 0
-              AND coalesce(killed, 0) = 0
             ORDER BY not_fully_idle DESC, last_modified_time DESC
-            LIMIT ?
-            """,
-            (max(1, int(limit)),),
+            """
         ).fetchall()
     except Exception:
-        return []
+        return [], set(), set(), False
     finally:
         if conn is not None:
             try:
@@ -146,11 +209,21 @@ def _discover_conversations(
             except Exception:
                 pass
 
+    max_results = max(1, int(limit))
     cutoff = (now_dt or datetime.now(timezone.utc)) - timedelta(days=max(1, int(archive_after_days)))
+    all_present_top_ids: Set[str] = set()
+    explicitly_inactive_ids: Set[str] = set(archived_ids)
     results: List[Dict[str, Any]] = []
     for r in rows:
         cid = str(r["conversation_id"] or "").strip()
         if not cid:
+            continue
+        all_present_top_ids.add(cid)
+        if bool(r["killed"]):
+            explicitly_inactive_ids.add(cid)
+        if cid in explicitly_inactive_ids:
+            continue
+        if len(results) >= max_results:
             continue
         is_busy = bool(r["not_fully_idle"]) or str(r["status"] or "").upper() in ("RUNNING", "ACTIVE", "CASCADE_RUN_STATUS_RUNNING")
         mod_dt = _parse_iso_dt(r["last_modified_time"])
@@ -174,6 +247,23 @@ def _discover_conversations(
             "transcript_path": str(tpath),
             "db_step_count": int(r["step_count"] or 0),
         })
+    return results, explicitly_inactive_ids, all_present_top_ids, True
+
+
+def _discover_conversations(
+    root: Path,
+    *,
+    limit: int = _MAX_TRACKED_CONVS,
+    archive_after_days: int = 3,
+    now_dt: Optional[datetime] = None,
+) -> List[Dict[str, Any]]:
+    """Read-only query of Antigravity conversation_summaries.db for top-level non-archived, non-killed active/recent sessions."""
+    results, _, _, _ = _inspect_conversations(
+        root,
+        limit=limit,
+        archive_after_days=archive_after_days,
+        now_dt=now_dt,
+    )
     return results
 
 
@@ -389,8 +479,8 @@ def evaluate_alert_level(
     cfg: Dict[str, Any],
 ) -> Tuple[str, List[str]]:
     """Evaluates green/yellow/red traffic light with hysteresis and CHECKPOINT reset."""
-    y_tok = int(cfg.get("yellow_tokens") or 450000)
-    r_tok = int(cfg.get("red_tokens") or 650000)
+    y_tok = int(cfg.get("yellow_tokens") or 300000)
+    r_tok = int(cfg.get("red_tokens") or 400000)
     y_avg = float(cfg.get("yellow_avg_latency_sec") or 45)
     r_step = float(cfg.get("red_step_latency_sec") or 90)
     y_inf = float(cfg.get("yellow_inflight_sec") or 60)
@@ -468,8 +558,10 @@ def _is_desktop_app_running() -> bool:
         return _APP_RUNNING_CACHE[1]
     alive = False
     try:
+        # macOS BSD pgrep excludes ancestor processes unless -a is passed;
+        # AgentHub.app spawns `hub serve` directly as a child process.
         proc = subprocess.run(
-            ["pgrep", "-x", "AgentHub"],
+            ["pgrep", "-a", "-x", "AgentHub"],
             stdin=subprocess.DEVNULL,
             stdout=subprocess.DEVNULL,
             stderr=subprocess.DEVNULL,
@@ -483,7 +575,13 @@ def _is_desktop_app_running() -> bool:
 
 
 def _send_headless_macos_notification(title: str, subtitle: str, body: str) -> None:
-    """Fallback notification via osascript ONLY when AgentHub.app desktop binary is not running."""
+    """Opt-in fallback notification via osascript for pure headless CLI use.
+
+    Disabled by default (requires AGENTHUB_ENABLE_OSASCRIPT=1) because macOS
+    attributes `osascript display notification` alerts to Script Editor.
+    """
+    if os.environ.get("AGENTHUB_ENABLE_OSASCRIPT") != "1":
+        return
     if os.environ.get("AGENTHUB_DISABLE_OSASCRIPT") == "1":
         return
     if _is_desktop_app_running():
@@ -574,7 +672,7 @@ def poll_once(
         now = now_dt or datetime.now(timezone.utc)
         agy_root = root or antigravity_root()
         archive_days = max(1, min(30, int(cfg.get("archive_after_days") or 3)))
-        discovered = _discover_conversations(
+        discovered, inactive_ids, present_top_ids, db_readable = _inspect_conversations(
             agy_root,
             limit=_MAX_TRACKED_CONVS,
             archive_after_days=archive_days,
@@ -582,6 +680,20 @@ def poll_once(
         )
         existing_all = list_watchdog_sessions(limit=200, include_archived=True, db=db)
         existing_map = {s["conversation_id"]: s for s in existing_all}
+
+        to_archive_ids: List[str] = []
+        for s in existing_all:
+            if s.get("archived"):
+                continue
+            scid = s["conversation_id"]
+            if scid in inactive_ids:
+                to_archive_ids.append(scid)
+            elif db_readable and scid not in present_top_ids:
+                to_archive_ids.append(scid)
+        synced_archived = archive_watchdog_sessions_by_ids(to_archive_ids, db=db)
+        for scid in to_archive_ids:
+            if scid in existing_map:
+                existing_map[scid] = dict(existing_map[scid], archived=True, is_busy=False)
 
         updated_count = 0
         alerts_emitted = 0
@@ -758,7 +870,8 @@ def poll_once(
                 compress_queued += 1
 
         cutoff_iso = (now - timedelta(days=archive_days)).isoformat(timespec="seconds").replace("+00:00", "Z")
-        archived_count = archive_stale_watchdog_sessions(cutoff_iso, db=db)
+        stale_archived = archive_stale_watchdog_sessions(cutoff_iso, db=db)
+        archived_count = synced_archived + stale_archived
 
         if (updated_count and (alerts_emitted or any_busy)) or archived_count:
             events.publish(
@@ -904,6 +1017,7 @@ def list_watchdog_payload(
         "summary": get_watchdog_summary(db=db),
         "projects": projects_list,
         "sessions": enriched,
+        "recent_launch": get_recent_handoff_launch(),
     }
 
 

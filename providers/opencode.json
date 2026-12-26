@@ -1,5 +1,5 @@
 {
-  "schema_version": 1,
+  "schema_version": 2,
   "id": "opencode",
   "name": "OpenCode",
   "short": "OpenCode",
@@ -21,7 +21,22 @@
   },
   "probe": {
     "version_args": ["--version"],
-    "capabilities": ["invoke", "stream", "usage_declarative"]
+    "capabilities": ["invoke", "stream", "acp_v1", "usage_declarative"]
+  },
+  "capabilities": {
+    "modes": ["readonly", "write", "worktree"],
+    "transport": "acp-stdio",
+    "supports_streaming": true,
+    "supports_cancel": true,
+    "supports_session_resume": true,
+    "supports_tool_control": true
+  },
+  "acp": {
+    "protocol": "acp-v1",
+    "command_args": ["acp"],
+    "transport": "stdio-jsonrpc",
+    "fallback_to_cli": true,
+    "init_timeout_sec": 15
   },
   "quota": {
     "type": "plan",

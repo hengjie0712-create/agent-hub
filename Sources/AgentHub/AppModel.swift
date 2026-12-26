@@ -64,6 +64,8 @@ struct HubQuotaSummaryDTO: Decodable {
     let summary: String?
     let presetId: String?
     let presets: [HubQuotaPresetDTO]?
+    let calibrated: Bool?
+    let basisNote: String?
 }
 
 struct HubAgentDTO: Decodable, Identifiable {
@@ -113,6 +115,11 @@ struct HubBudgetDTO: Decodable {
 struct HubModelsDTO: Decodable {
     let currentModel: String?
     let currentEffort: String?
+    let currentContext: String?
+    let currentAdvisor: String?
+    let defaultAdvisor: String?
+    let supportsAdvisor: Bool?
+    let advisorOptions: [HubModelOptionDTO]?
     let currentSpec: String?
     let options: [HubModelOptionDTO]?
 }
@@ -226,6 +233,32 @@ final class AppModel: ObservableObject {
     @Published private(set) var watchdogNotifyYellow = false
     @Published private(set) var watchdogTopAlert: HubWatchdogTopAlertDTO?
     @Published private(set) var pendingNotificationAlert: HubWatchdogTopAlertDTO?
+
+    // Floating Singularity Pet & Bubble state (persisted via UserDefaults).
+    @Published private(set) var petEnabled: Bool
+    @Published private(set) var petSkin: PetSkin
+    @Published private(set) var petSize: PetSizePreset
+    @Published private(set) var petDockEdge: PetDockEdge
+    @Published private(set) var petHoverExpandCompanion: Bool
+    @Published private(set) var petNotificationChannel: PetNotificationChannel
+    @Published private(set) var petBubble: PetBubbleItem?
+    @Published private(set) var petBubbleHovered = false
+    @Published private(set) var petBubbleToast: String?
+    @Published private(set) var petBubbleSnoozedUntil: Date?
+    @Published private(set) var handoffInFlightIDs: Set<String> = []
+    @Published private(set) var sseConnected = false
+    @Published private(set) var petAlertPulseDate: Date?
+
+    private var seenAlertKeys: [String] = []
+    private var seenAlertKeySet: Set<String> = []
+    private var hasSeededAlertBaseline = false
+    private var lastAutoBubbleAt: Date?
+    private var bubbleTimer: Timer?
+    private var bubbleRemainingSec: TimeInterval = 0
+    private var bubbleTimerStartedAt: Date?
+    private var eventStream: HubEventStream?
+    private var debouncedRefreshTask: Task<Void, Never>?
+    private var notifiedRunIDs: Set<String> = []
     private var lastNotifiedAlertKey = ""
 
     // Interface state lives on the model: the Command Line Tools toolchain ships without the
@@ -238,9 +271,23 @@ final class AppModel: ObservableObject {
     @Published var usagePeriod: UsagePeriod
 
     static let usagePeriodKey = "usagePeriod"
+    static let petEnabledKey = "petEnabled"
+    static let petSkinKey = "petSkin"
+    static let petSkinNestSeededKey = "petSkinNestSeededV09"
+    static let petSizeKey = "petSize"
+    static let petDockEdgeKey = "petDockEdge"
+    static let petHoverExpandKey = "petHoverExpandCompanion"
+    static let petEdgeAutoHideSeededKey = "petEdgeAutoHideSeededV09"
+    static let petClickToOpenSeededKey = "petClickToOpenSeededV091"
+    static let petNotificationChannelKey = "petNotificationChannel"
+    static let petSeenAlertKeysKey = "petSeenAlertKeys"
 
-    let baseURL: URL
+    private(set) var baseURL: URL
     private let session: URLSession
+    var onCompanionMessageUpdate: ((CompanionMessageUpdateEventDTO) -> Void)?
+    var onCompanionReply: ((CompanionReplyEventDTO) -> Void)?
+    var onProactiveInsight: ((ProactiveInsightDTO) -> Void)?
+    var onShouldSuppressProactiveBubble: (() -> Bool)?
     private var refreshInFlight = false
     private var hubRefreshInFlight = false
 
@@ -259,10 +306,518 @@ final class AppModel: ObservableObject {
         self.session = URLSession(configuration: cfg)
 
         // A week is the default: "today" reads as "no record" for every app not opened since midnight.
-        let savedPeriod = UserDefaults.standard.string(forKey: Self.usagePeriodKey)
+        let defaults = UserDefaults.standard
+        let savedPeriod = defaults.string(forKey: Self.usagePeriodKey)
         usagePeriod = UsagePeriod(rawValue: savedPeriod ?? "") ?? .week
+
+        if defaults.object(forKey: Self.petEnabledKey) == nil {
+            petEnabled = true
+        } else {
+            petEnabled = defaults.bool(forKey: Self.petEnabledKey)
+        }
+        if !defaults.bool(forKey: Self.petSkinNestSeededKey) {
+            defaults.set(true, forKey: Self.petSkinNestSeededKey)
+            defaults.set(PetSkin.nest.rawValue, forKey: Self.petSkinKey)
+            petSkin = .nest
+        } else {
+            petSkin = PetSkin(rawValue: defaults.string(forKey: Self.petSkinKey) ?? "") ?? .nest
+        }
+        petSize = PetSizePreset(rawValue: defaults.string(forKey: Self.petSizeKey) ?? "") ?? .standard
+        if !defaults.bool(forKey: Self.petEdgeAutoHideSeededKey) {
+            defaults.set(true, forKey: Self.petEdgeAutoHideSeededKey)
+            defaults.set(PetDockEdge.right.rawValue, forKey: Self.petDockEdgeKey)
+            defaults.set(false, forKey: Self.petHoverExpandKey)
+            defaults.set(0.985, forKey: "petPosU")
+            defaults.set(0.02, forKey: "petPosV")
+            petDockEdge = .right
+            petHoverExpandCompanion = false
+        } else {
+            petDockEdge = PetDockEdge(rawValue: defaults.string(forKey: Self.petDockEdgeKey) ?? "") ?? .right
+            if defaults.object(forKey: Self.petHoverExpandKey) == nil {
+                petHoverExpandCompanion = false
+            } else {
+                petHoverExpandCompanion = defaults.bool(forKey: Self.petHoverExpandKey)
+            }
+        }
+        if !defaults.bool(forKey: Self.petClickToOpenSeededKey) {
+            defaults.set(true, forKey: Self.petClickToOpenSeededKey)
+            defaults.set(false, forKey: Self.petHoverExpandKey)
+            petHoverExpandCompanion = false
+        }
+        petNotificationChannel = PetNotificationChannel(rawValue: defaults.string(forKey: Self.petNotificationChannelKey) ?? "") ?? .petBubbleOnly
+        if let savedKeys = defaults.stringArray(forKey: Self.petSeenAlertKeysKey) {
+            seenAlertKeys = savedKeys
+            seenAlertKeySet = Set(savedKeys)
+            hasSeededAlertBaseline = true
+        }
+
         agents = AgentID.displayOrder.compactMap { AgentCatalog.all[$0] }.map { AgentState(descriptor: $0) }
         scanInstalledApps()
+    }
+
+    // MARK: - Pet Computed State & Preferences
+
+    var petBaseState: PetBaseState {
+        if watchdogRedCount > 0 { return .alertRed(watchdogRedCount) }
+        if watchdogNotifyYellow && watchdogYellowCount > 0 { return .alertYellow(watchdogYellowCount) }
+        if activeRunsCount > 0 { return .active(activeRunsCount) }
+        return .idle
+    }
+
+    var activeSatelliteAgentIDs: Set<String> {
+        var out = Set<String>()
+        for (id, dto) in hubAgents where (dto.activeRunCount ?? 0) > 0 {
+            out.insert(id)
+        }
+        return out
+    }
+
+    var cooldownSatelliteAgentIDs: Set<String> {
+        var out = Set<String>()
+        for (id, dto) in hubAgents where dto.budget?.cooldown_active == true {
+            out.insert(id)
+        }
+        return out
+    }
+
+    var installedSatelliteAgentIDs: Set<String> {
+        var out = Set(agents.filter(\.installed).map { $0.id.rawValue })
+        for (id, dto) in hubAgents where dto.installed == true {
+            out.insert(id)
+        }
+        return out
+    }
+
+    var isPetBubbleSnoozed: Bool {
+        guard let until = petBubbleSnoozedUntil else { return false }
+        return until > Date()
+    }
+
+    func setPetEnabled(_ enabled: Bool) {
+        petEnabled = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.petEnabledKey)
+        if !enabled {
+            dismissPetBubble()
+        }
+    }
+
+    func setPetSkin(_ skin: PetSkin) {
+        petSkin = skin
+        UserDefaults.standard.set(skin.rawValue, forKey: Self.petSkinKey)
+    }
+
+    func setPetSize(_ size: PetSizePreset) {
+        petSize = size
+        UserDefaults.standard.set(size.rawValue, forKey: Self.petSizeKey)
+    }
+
+    func setPetDockEdge(_ edge: PetDockEdge) {
+        petDockEdge = edge
+        UserDefaults.standard.set(edge.rawValue, forKey: Self.petDockEdgeKey)
+    }
+
+    func setPetHoverExpandCompanion(_ enabled: Bool) {
+        petHoverExpandCompanion = enabled
+        UserDefaults.standard.set(enabled, forKey: Self.petHoverExpandKey)
+    }
+
+    func setPetNotificationChannel(_ channel: PetNotificationChannel) {
+        petNotificationChannel = channel
+        UserDefaults.standard.set(channel.rawValue, forKey: Self.petNotificationChannelKey)
+        if channel == .systemBannerOnly {
+            dismissPetBubble()
+        }
+    }
+
+    func snoozePetBubble(minutes: Int) {
+        petBubbleSnoozedUntil = Date().addingTimeInterval(TimeInterval(max(1, minutes) * 60))
+        dismissPetBubble()
+        showNotice("桌宠气泡已暂停 \(minutes) 分钟")
+    }
+
+    func clearPetBubbleSnooze() {
+        petBubbleSnoozedUntil = nil
+        showNotice("已恢复桌宠气泡提醒")
+    }
+
+    func triggerPetAlertPulse() {
+        petAlertPulseDate = Date()
+    }
+
+    /// Configures demo/snapshot state for offscreen rendering verification.
+    func applyPetSnapshotDemo(state: String, skin: PetSkin) {
+        petEnabled = true
+        petSkin = skin
+        hubConnected = true
+        switch state {
+        case "active":
+            activeRunsCount = 2
+            watchdogRedCount = 0
+            watchdogYellowCount = 0
+            watchdogNotifyYellow = false
+            petBubble = nil
+            petDockEdge = .none
+            var updated = hubAgents
+            for id in ["codex", "workbuddy"] {
+                updated[id] = HubAgentDTO(
+                    id: id, name: id, shortName: id, bundleId: nil, color: nil,
+                    installed: true, running: true, tier: "active", installHint: nil,
+                    activeRunCount: 1, activeSessions: 1, sessionCount: 1,
+                    cli: nil, budget: nil, models: nil, usage: nil, quota: nil, health: nil
+                )
+            }
+            hubAgents = updated
+        case "alert":
+            activeRunsCount = 0
+            watchdogRedCount = 3
+            watchdogYellowCount = 0
+            watchdogNotifyYellow = false
+            petDockEdge = .none
+            petAlertPulseDate = Date()
+            petBubble = PetBubbleItem(
+                id: "snapshot-alert",
+                kind: .watchdogAlert(
+                    convId: "demo-conv",
+                    title: "review_quant_strategy_alpha",
+                    projectName: "AgentHub Demo",
+                    level: "red",
+                    tokens: 415000,
+                    reason: "上下文达 415K tokens（红灯线 400K），增量交接单已就绪。",
+                    handoffReady: true,
+                    handoffPrompt: nil,
+                    alertAt: "2026-12-26T06:40:00Z",
+                    extraRedCount: 2
+                ),
+                createdAt: Date(),
+                autoHideSeconds: 60
+            )
+        case "docked":
+            activeRunsCount = 0
+            watchdogRedCount = 1
+            watchdogYellowCount = 0
+            petDockEdge = .right
+            petBubble = nil
+        default: // idle
+            activeRunsCount = 0
+            watchdogRedCount = 0
+            watchdogYellowCount = 0
+            petDockEdge = .none
+            petBubble = nil
+        }
+    }
+
+    // MARK: - SSE Real-time Event Stream
+
+    func startEventStream() {
+        if eventStream != nil { return }
+        let stream = HubEventStream(
+            baseURL: baseURL,
+            tokenProvider: { [weak self] in self?.hubAuthToken() },
+            onEvent: { [weak self] eventName, data, _ in
+                self?.handleSSEEvent(name: eventName, data: data)
+            },
+            onConnectionChange: { [weak self] connected in
+                self?.sseConnected = connected
+            }
+        )
+        eventStream = stream
+        stream.start()
+    }
+
+    func stopEventStream() {
+        eventStream?.stop()
+        eventStream = nil
+        debouncedRefreshTask?.cancel()
+        debouncedRefreshTask = nil
+        invalidateBubbleTimer()
+    }
+
+    private func scheduleDebouncedHubRefresh(delayMs: UInt64 = 800) {
+        debouncedRefreshTask?.cancel()
+        debouncedRefreshTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: delayMs * 1_000_000)
+            guard !Task.isCancelled else { return }
+            await self?.refreshHubState()
+        }
+    }
+
+    private func handleSSEEvent(name: String, data: Data) {
+        switch name {
+        case "watchdog_alert":
+            guard let dto = try? JSONDecoder().decode(HubWatchdogAlertEventDTO.self, from: data) else {
+                scheduleDebouncedHubRefresh(delayMs: 300)
+                return
+            }
+            let lvl = dto.alert_level ?? "yellow"
+            let alertAt = dto.last_alert_at ?? ""
+            let tok = dto.context_tokens ?? 0
+            let reason = dto.reasons?.first ?? "上下文水位偏高"
+            // Ignore stale replayed alerts older than 5 minutes.
+            if let dt = Self.parseISO(alertAt), Date().timeIntervalSince(dt) > 300 {
+                scheduleDebouncedHubRefresh(delayMs: 500)
+                return
+            }
+            routeWatchdogAlert(
+                convId: dto.conversation_id,
+                title: dto.title ?? String(dto.conversation_id.prefix(8)),
+                projectName: dto.project_name ?? "",
+                level: lvl,
+                tokens: tok,
+                reason: reason,
+                handoffReady: dto.handoff_ready == true,
+                handoffPrompt: dto.prompt,
+                alertAt: alertAt,
+                fromPolling: false
+            )
+            scheduleDebouncedHubRefresh(delayMs: 500)
+
+        case "run_update":
+            if let dto = try? JSONDecoder().decode(HubRunUpdateEventDTO.self, from: data) {
+                let rid = dto.resolvedId
+                let st = (dto.status ?? "").lowercased()
+                if !rid.isEmpty && (st == "succeeded" || st == "failed") && !notifiedRunIDs.contains(rid) {
+                    notifiedRunIDs.insert(rid)
+                    if notifiedRunIDs.count > 120 {
+                        notifiedRunIDs.removeFirst()
+                    }
+                    let succeeded = st == "succeeded"
+                    let canShowRunBubble = petEnabled
+                        && petNotificationChannel != .systemBannerOnly
+                        && !isPetBubbleSnoozed
+                        && (petBubble == nil || petBubble?.isRedAlert != true)
+                    if canShowRunBubble {
+                        let agList = dto.agents ?? []
+                        let agText = agList.isEmpty ? "外部 CLI" : agList.map { shortName(for: $0) }.joined(separator: "、")
+                        let item = PetBubbleItem(
+                            id: "run|\(rid)|\(st)",
+                            kind: .runFinished(
+                                runId: rid,
+                                title: (dto.title?.isEmpty == false ? dto.title! : "后台编排任务"),
+                                agents: agList,
+                                succeeded: succeeded,
+                                summary: succeeded ? "\(agText) 执行完成" : "\(agText) 执行失败，请打开工作台查看详情"
+                            ),
+                            createdAt: Date(),
+                            autoHideSeconds: succeeded ? 5.0 : 10.0
+                        )
+                        presentPetBubble(item)
+                    }
+                }
+            }
+            scheduleDebouncedHubRefresh(delayMs: 800)
+
+        case "watchdog_update":
+            scheduleDebouncedHubRefresh(delayMs: 800)
+
+        case "companion_message_update":
+            if let dto = try? JSONDecoder().decode(CompanionMessageUpdateEventDTO.self, from: data) {
+                onCompanionMessageUpdate?(dto)
+            }
+
+        case "companion_reply":
+            if let dto = try? JSONDecoder().decode(CompanionReplyEventDTO.self, from: data) {
+                onCompanionReply?(dto)
+                let suppressed = onShouldSuppressProactiveBubble?() ?? false
+                let canShow = petEnabled
+                    && !suppressed
+                    && petNotificationChannel != .systemBannerOnly
+                    && !isPetBubbleSnoozed
+                    && (petBubble == nil || petBubble?.isRedAlert != true)
+                if canShow && (dto.is_background == true) {
+                    let agName = dto.agent_id.flatMap { $0.isEmpty ? nil : shortName(for: $0) } ?? ""
+                    let item = PetBubbleItem(
+                        id: "comp|\(dto.message_id)",
+                        kind: .companionReply(
+                            threadId: dto.thread_id,
+                            title: dto.status == "failed" ? "后台慢跑失败" : "后台慢跑完成",
+                            preview: dto.preview ?? "",
+                            agentName: agName,
+                            isBackground: true
+                        ),
+                        createdAt: Date(),
+                        autoHideSeconds: 9.0
+                    )
+                    presentPetBubble(item)
+                }
+            }
+
+        case "proactive_insight":
+            if let dto = try? JSONDecoder().decode(ProactiveInsightDTO.self, from: data) {
+                onProactiveInsight?(dto)
+                let suppressed = onShouldSuppressProactiveBubble?() ?? false
+                let canShow = petEnabled
+                    && !suppressed
+                    && petNotificationChannel != .systemBannerOnly
+                    && !isPetBubbleSnoozed
+                    && (petBubble == nil || petBubble?.isRedAlert != true)
+                if canShow && dto.status == "unread" {
+                    let item = PetBubbleItem(
+                        id: "insight|\(dto.id)",
+                        kind: .proactiveInsight(
+                            insightId: dto.id,
+                            category: dto.category,
+                            title: dto.title,
+                            body: dto.body,
+                            suggestedPrompt: dto.suggested_prompt ?? ""
+                        ),
+                        createdAt: Date(),
+                        autoHideSeconds: 11.0
+                    )
+                    presentPetBubble(item)
+                }
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - Single-Channel Notification Router & Bubble Lifecycle
+
+    private func recordSeenAlertKey(_ key: String) {
+        if seenAlertKeySet.contains(key) { return }
+        seenAlertKeySet.insert(key)
+        seenAlertKeys.append(key)
+        if seenAlertKeys.count > 100 {
+            let removed = seenAlertKeys.removeFirst()
+            seenAlertKeySet.remove(removed)
+        }
+        UserDefaults.standard.set(seenAlertKeys, forKey: Self.petSeenAlertKeysKey)
+    }
+
+    private func routeWatchdogAlert(
+        convId: String,
+        title: String,
+        projectName: String,
+        level: String,
+        tokens: Int,
+        reason: String,
+        handoffReady: Bool,
+        handoffPrompt: String?,
+        alertAt: String,
+        fromPolling: Bool
+    ) {
+        guard level == "red" || (level == "yellow" && watchdogNotifyYellow) else { return }
+        let key = "\(convId)|\(level)|\(alertAt)"
+        guard !alertAt.isEmpty, key != lastNotifiedAlertKey, !seenAlertKeySet.contains(key) else { return }
+
+        // On very first polling pass with no persisted history, seed baseline silently without popping stale alerts.
+        if fromPolling && !hasSeededAlertBaseline {
+            hasSeededAlertBaseline = true
+            recordSeenAlertKey(key)
+            lastNotifiedAlertKey = key
+            return
+        }
+        hasSeededAlertBaseline = true
+        lastNotifiedAlertKey = key
+        recordSeenAlertKey(key)
+
+        // Pulse the floating pet briefly for attention.
+        if level == "red" || level == "yellow" {
+            petAlertPulseDate = Date()
+        }
+
+        let usePetBubble = petEnabled && petNotificationChannel != .systemBannerOnly
+        let useSystemBanner = !petEnabled || petNotificationChannel != .petBubbleOnly
+
+        if usePetBubble && !isPetBubbleSnoozed {
+            let isEscalation = level == "red" && (petBubble?.isRedAlert != true)
+            let now = Date()
+            let withinThrottle = lastAutoBubbleAt.map { now.timeIntervalSince($0) < 15.0 } ?? false
+            if petBubble == nil || isEscalation || !withinThrottle {
+                lastAutoBubbleAt = now
+                let extra = max(0, (level == "red" ? watchdogRedCount - 1 : 0))
+                let item = PetBubbleItem(
+                    id: key,
+                    kind: .watchdogAlert(
+                        convId: convId,
+                        title: title,
+                        projectName: projectName,
+                        level: level,
+                        tokens: tokens,
+                        reason: reason,
+                        handoffReady: handoffReady,
+                        handoffPrompt: handoffPrompt,
+                        alertAt: alertAt,
+                        extraRedCount: extra
+                    ),
+                    createdAt: now,
+                    autoHideSeconds: level == "red" ? 14.0 : 8.0
+                )
+                presentPetBubble(item)
+            }
+        }
+
+        if useSystemBanner {
+            pendingNotificationAlert = HubWatchdogTopAlertDTO(
+                conversation_id: convId,
+                title: title,
+                project_name: projectName,
+                workspace_path: nil,
+                alert_level: level,
+                context_tokens: tokens,
+                avg_latency_sec: nil,
+                reasons: [reason],
+                handoff_ready: handoffReady,
+                handoff_path: nil,
+                handoff_prompt: handoffPrompt,
+                last_alert_at: alertAt
+            )
+        }
+    }
+
+    func presentPetBubble(_ item: PetBubbleItem) {
+        petBubbleToast = nil
+        petBubble = item
+        petBubbleHovered = false
+        startBubbleTimer(seconds: item.autoHideSeconds)
+    }
+
+    func dismissPetBubble() {
+        invalidateBubbleTimer()
+        petBubbleHovered = false
+        petBubbleToast = nil
+        petBubble = nil
+    }
+
+    func setPetBubbleHovered(_ hovered: Bool) {
+        guard petBubbleHovered != hovered else { return }
+        petBubbleHovered = hovered
+        guard petBubble != nil else { return }
+        if hovered {
+            if let started = bubbleTimerStartedAt {
+                bubbleRemainingSec = max(3.0, bubbleRemainingSec - Date().timeIntervalSince(started))
+            }
+            invalidateBubbleTimer()
+        } else {
+            let resumeSec = max(3.0, bubbleRemainingSec > 0 ? bubbleRemainingSec : 6.0)
+            startBubbleTimer(seconds: resumeSec)
+        }
+    }
+
+    private func startBubbleTimer(seconds: TimeInterval) {
+        invalidateBubbleTimer()
+        bubbleRemainingSec = seconds
+        bubbleTimerStartedAt = Date()
+        let timer = Timer(timeInterval: seconds, repeats: false) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, !self.petBubbleHovered else { return }
+                self.dismissPetBubble()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        bubbleTimer = timer
+    }
+
+    private func invalidateBubbleTimer() {
+        bubbleTimer?.invalidate()
+        bubbleTimer = nil
+        bubbleTimerStartedAt = nil
+    }
+
+    private static func parseISO(_ raw: String) -> Date? {
+        guard !raw.isEmpty else { return nil }
+        return isoFractional.date(from: raw) ?? isoPlain.date(from: raw)
     }
 
     var installedAgents: [AgentState] { agents.filter(\.installed) }
@@ -514,7 +1069,16 @@ final class AppModel: ObservableObject {
         }
     }
 
-    private func hubAuthToken() -> String? {
+    func setBaseURL(_ url: URL) {
+        guard url != baseURL else { return }
+        baseURL = url
+        if eventStream != nil {
+            stopEventStream()
+            startEventStream()
+        }
+    }
+
+    func hubAuthToken() -> String? {
         let envDir = ProcessInfo.processInfo.environment["AGENTHUB_DATA_DIR"]
         let baseDir: URL
         if let envDir, !envDir.isEmpty {
@@ -582,18 +1146,27 @@ final class AppModel: ObservableObject {
                 watchdogNotifyYellow = wd.notifyYellow ?? false
                 watchdogTopAlert = wd.topAlert
                 if let top = wd.topAlert, let lvl = top.alert_level, lvl == "red" || (lvl == "yellow" && watchdogNotifyYellow) {
-                    let tsKey = top.last_alert_at ?? ""
-                    let key = "\(top.conversation_id)|\(lvl)|\(tsKey)"
-                    if !tsKey.isEmpty && key != lastNotifiedAlertKey {
-                        lastNotifiedAlertKey = key
-                        pendingNotificationAlert = top
-                    }
+                    routeWatchdogAlert(
+                        convId: top.conversation_id,
+                        title: top.title ?? String(top.conversation_id.prefix(8)),
+                        projectName: top.project_name ?? "",
+                        level: lvl,
+                        tokens: top.context_tokens ?? 0,
+                        reason: top.reasons?.first ?? "上下文水位偏高",
+                        handoffReady: top.handoff_ready == true,
+                        handoffPrompt: top.handoff_prompt,
+                        alertAt: top.last_alert_at ?? "",
+                        fromPolling: true
+                    )
+                } else {
+                    hasSeededAlertBaseline = true
                 }
             } else {
                 watchdogRedCount = 0
                 watchdogYellowCount = 0
                 watchdogNotifyYellow = false
                 watchdogTopAlert = nil
+                hasSeededAlertBaseline = true
             }
         } catch {
             hubConnected = false
@@ -639,47 +1212,103 @@ final class AppModel: ObservableObject {
 
     /// Triggers one-click handoff (copies 2-line prompt + switches to Antigravity).
     func launchHandoff(convId: String, prompt: String?) {
+        guard !handoffInFlightIDs.contains(convId) else { return }
+        handoffInFlightIDs.insert(convId)
+
         if let prompt, !prompt.isEmpty {
             let pb = NSPasteboard.general
             pb.clearContents()
             pb.setString(prompt, forType: .string)
         }
         Task {
+            defer { handoffInFlightIDs.remove(convId) }
             let url = baseURL.appendingPathComponent("api/watchdog/sessions/\(convId)/launch_handoff")
             var req = URLRequest(url: url)
             req.httpMethod = "POST"
             applyHubAuth(&req, jsonPost: true)
             req.httpBody = try? JSONSerialization.data(withJSONObject: ["open_app": true, "copy_prompt": true])
+            let fallbackTip = "已复制交接指令并切到 Antigravity；⌘N 新窗 → ⌘V 粘贴或输 /handoff"
+            var resolvedTip = fallbackTip
             do {
-                let (_, resp) = try await session.data(for: req)
+                let (data, resp) = try await session.data(for: req)
                 if (resp as? HTTPURLResponse)?.statusCode == 200 {
-                    showNotice("已复制交接指令并切到 Antigravity")
+                    let tip = (try? JSONSerialization.jsonObject(with: data) as? [String: Any])?["tip"] as? String
+                    resolvedTip = (tip?.isEmpty == false) ? tip! : fallbackTip
                 } else {
                     activate(.antigravity)
-                    showNotice("已复制交接指令并切到 Antigravity")
                 }
             } catch {
                 activate(.antigravity)
-                showNotice("已复制交接指令并切到 Antigravity")
+            }
+            showNotice(resolvedTip)
+            if case .watchdogAlert(let activeCid, _, _, _, _, _, _, _, _, _) = petBubble?.kind, activeCid == convId {
+                petBubbleToast = "✓ 已复制交接指令并切到 Antigravity"
+                let bubbleId = petBubble?.id
+                Task {
+                    try? await Task.sleep(nanoseconds: 1_600_000_000)
+                    guard self.petBubble?.id == bubbleId else { return }
+                    self.dismissPetBubble()
+                }
             }
         }
     }
 
-    /// Switches model and/or reasoning effort for an external CLI agent via the Hub daemon.
-    func setAgentModel(agentId: String, model: String, effort: String?) async {
+    /// Mutes a watchdog session via `POST /api/watchdog/sessions/<convId>/mute`.
+    func muteWatchdogSession(convId: String, minutes: Int = 120, untilCheckpoint: Bool = false, unmute: Bool = false) async {
+        let url = baseURL.appendingPathComponent("api/watchdog/sessions/\(convId)/mute")
+        var req = URLRequest(url: url)
+        req.httpMethod = "POST"
+        applyHubAuth(&req, jsonPost: true)
+        let payload: [String: Any] = [
+            "minutes": max(1, min(1440, minutes)),
+            "until_checkpoint": untilCheckpoint,
+            "unmute": unmute,
+        ]
+        req.httpBody = try? JSONSerialization.data(withJSONObject: payload)
+        do {
+            let (_, resp) = try await session.data(for: req)
+            guard (resp as? HTTPURLResponse)?.statusCode == 200 else {
+                showNotice("静默操作失败")
+                return
+            }
+            let msg = unmute ? "已取消静默" : (untilCheckpoint ? "✓ 已静默至下个检查点" : "✓ 已静默 \(minutes >= 60 ? "\(minutes / 60) 小时" : "\(minutes) 分钟")")
+            showNotice(msg)
+            if case .watchdogAlert(let activeCid, _, _, _, _, _, _, _, _, _) = petBubble?.kind, activeCid == convId {
+                petBubbleToast = msg
+                let bubbleId = petBubble?.id
+                Task { [weak self] in
+                    try? await Task.sleep(nanoseconds: 1_200_000_000)
+                    guard let self, self.petBubble?.id == bubbleId else { return }
+                    self.dismissPetBubble()
+                }
+            }
+            await refreshHubState()
+        } catch {
+            showNotice("静默操作失败：\(error.localizedDescription)")
+        }
+    }
+
+    /// Switches model, reasoning effort, and/or advisor model for an external CLI agent via the Hub daemon.
+    func setAgentModel(agentId: String, model: String?, effort: String?, advisor: String? = nil) async {
         guard modelSavingAgent == nil else { return }
         modelSavingAgent = agentId
         defer { modelSavingAgent = nil }
 
-        var body: [String: Any] = ["model": model]
+        var body: [String: Any] = [:]
+        if let model {
+            body["model"] = model
+        }
         if let effort, !effort.isEmpty {
             body["effort"] = effort
+        }
+        if let advisor {
+            body["advisor"] = advisor
         }
         guard let decoded = await postBudgetUpdate(agentId: agentId, body: body) else {
             showNotice("切换 \(shortName(for: agentId)) 模型失败")
             return
         }
-        let spec = decoded.models?.currentSpec ?? (effort.map { "\(model) · \($0)" } ?? model)
+        let spec = decoded.models?.currentSpec ?? (model ?? "")
         showNotice("\(shortName(for: agentId)) 已切换至 \(spec)")
         await refreshHubState()
     }

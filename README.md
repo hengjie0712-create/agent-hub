@@ -1,6 +1,8 @@
-# Agent Hub v0.8
+# Agent Hub v0.10.0
 
-A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** developers to observe, budget, and orchestrate local AI agent CLIs in one place — plug-and-play, offline-first, and zero credential scraping.
+[English](README.en.md) | **中文**
+
+A lightweight **multi-CLI orchestrator + macOS Menu Bar / Dock Cockpit / Interactive Desktop Pet Companion** that lets any host (Antigravity, Claude Code, Codex, or CLI/MCP clients) delegate, independently review, budget, and recover work across your installed local AI agent CLIs — plug-and-play, offline-first, and zero credential scraping.
 
 <p align="center">
   <img src="antigravity-plugin/assets/logo.svg" width="96" height="96" alt="Agent Hub — Calligraphic Relay" />
@@ -11,12 +13,33 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
   <img src="docs/assets/cockpit-dark.png" width="49%" alt="Agent Hub v0.8 Cockpit (Dark)" />
 </p>
 
-## What's New in v0.8.1
+## What's New in v0.10.0
 
-- **Context Watchdog UX & 1M-Model Thresholds**: Active-first sorting (`is_busy DESC, last_modified_at DESC`), Top 5 visible by default with fold toggle, automatic **3-day stale archival** (configurable `1–30` days), **red-only notifications & auto-compression**, and tuned **`450K / 650K`** token defaults.
+- **Provider Protocol v2 + ACP v1 Pilot** (`hub/providers.py`, `hub/acp_client.py`, `providers/opencode.json`): Structured `capabilities` declarations (`modes`, `transport`, streaming/cancel/resume/tool flags), a pure-stdlib JSON-RPC 2.0 ACP v1 stdio client with fail-closed `session/request_permission` handling (`readonly` always cancels), and seamless hybrid CLI fallback on older OpenCode binaries.
+- **Independent Verification Harness** (`hub/verifier.py`, `hub/worktree.py`, `hub/orchestrator.py`, `hub/longrun.py`): DB migration `5` adds `verify_cmd` and `verification_json` / `verification_status`. Enforces command & independent reviewer gates (`reviewer != writer`, strict `VERDICT: PASS`), rejects premature loop `stop_marker` exits until verification passes, and blocks unverified merges via `worktree merge --require-verified`.
+- **Open-Source Launch Engineering Suite**: Cross-platform zero-dependency `pyproject.toml` (`pipx install .` exposes `agenthub` & `agenthub-mcp` on Linux/macOS), bilingual `EN / ZH` Web Cockpit (`hub/web/assets/i18n.js`), Playwright Chromium E2E test suite (`tests/e2e/test_studio_e2e.py`), GitHub Release workflow (`.github/workflows/release.yml`), and OSS community docs (`README.en.md`, `CONTRIBUTING.md`, `SECURITY.md`).
+
+## Previous Highlights (v0.9.1)
+
+- **Trustworthy Multi-CLI Review & Outcome Semantics**: Splits process state from opinion coverage (`outcome`: `complete` / `partial` / `failed` / `cancelled`, `coverage`: `received/required/missing`), adds `selection` modes (`strict` / `prefer` / `auto`) so explicit picks are never silently swapped, and introduces **`retry_missing`** (`agenthub retry-missing <run_id>` & MCP `agenthub_jobs(action="retry_missing")`) to re-run ONLY missing reviewers without re-billing succeeded ones.
+- **Cross-Process Cancel Guard & Write/Worktree Fail-Closed**: Persists cancellation intent before signalling processes and rejects late worker overwrites (`guard_not_cancelled`), validates write/worktree project directories & Git roots before execution (never falling back to `HOME` or `cwd`), and adds a **rolling 6/10 failure-rate circuit breaker** for loops.
+- **Tighter Declarative Security & Zero-Cost Offline Demo**: Minimal baseline environment for third-party declarative CLIs, built-in override protection, `{model}` / `{effort}` template support (fixing `ollama.json`), `prompt_mode="stdin"`, strict version probes & `quick_ping` echo checks, project-scoped memory & opt-in proactive LLM polish, zero-warning `agy plugin validate`, and **`agenthub demo`** (zero-cost offline dual-CLI review + retry-missing walkthrough).
+- **4-D NEST Google Wool-Felt Pet & Expressive Live Eyes**: Default translucent wool-felt plush companion with harmonic-inpainted dome, 3D gaze tracking, double blinks, idle curious glances, thinking scan, alert reactions, sleeping offline crescents, and `--exercise-pet` automated AppKit GUI verification (6/6).
+
+## Previous Highlights (v0.9.0)
+
+- **Desktop Pet Companion (Direct Chat & Economy Background Tasks)**: Clicking the floating Singularity Pet now opens a native frosted SwiftUI **Companion Drawer** (`对话 / 洞察 / 设置`, while the Menu Bar icon retains `总览 / 会话 / 用量` monitoring). Chat directly, auto-route low-urgency tasks to the cheapest healthy model (`省钱自动` — including local zero-cost **Ollama**), enforce daily economy spend caps & quota guardrails, or launch detached `后台慢跑` / `循环` runs that bubble back upon completion.
+- **Cross-Agent Local Memory & Proactive Insights**: Read-only, redacted incremental memory index (`hub/memory.py` + SQLite FTS5) across Antigravity, Claude, Codex, WorkBuddy, ZCode, MiniMax, Qoder, and Hub runs — paired with a quiet-hours-aware proactive reflection engine (`hub/proactive.py`) surfacing `遗忘线头`, `重复踩坑`, `成本优化`, and `跨工具关联` insights with 1-click `交给后台跑` and `👍 / 少推` feedback.
+- **Production Observability & Daemon Resilience**: Rotating redacted file logs (`~/Library/Logs/AgentHub/daemon.log`), sanitized diagnostics export (`/api/diagnostics/export`), formal SQLite `schema_migrations` + busy retry, `runtime.json` version mismatch restart, port-conflict fallback (`17891–17910`), auto-restart self-healing, bundled standalone Python hook (`AGENTHUB_BUNDLE_PYTHON_DIR`), Sparkle-ready appcast metadata, `SMAppService` launch-at-login, customizable global hotkey, and Swift `--contract-test` against real Python payloads.
+- **11 Providers (incl. Local Offline Ollama)**: Added `providers/ollama.json` for zero-cost, 100% local companion chat & memory reflection.
+
+## Previous Highlights (v0.8.1)
+
+- **Context Watchdog UX & 1M-Model Thresholds**: Active-first sorting (`is_busy DESC, last_modified_at DESC`), Top 3 visible by default with fold toggle, automatic **3-day stale archival** (configurable `1–30` days), **red-only notifications & auto-compression**, and tuned **`300K / 400K`** token defaults.
 - **Clearer Cockpit Information Architecture**: Minimal global topbar, dynamic semantic headers (`舰队总控概览` / `任务消息板` / `成员配置` / `舰队拓扑关系图`), Overview deduplicated into Watchdog + Recent Runs + Fleet Quick View, and a pinned Task Context Bar (`#board-context-bar`) inside Message Board with an inline task switcher.
 - **Collapsible Core & Rich Active Fleet Sidebar**: Persisted collapse toggle for `COMMAND CORE`, plus richer `ACTIVE FLEET` cards showing model/effort, role, quota source badge (`官`/`估`), today's tokens/estimated USD, 7-day tokens, and an `MD` indicator when custom role guidance is configured.
 - **Per-Member Role Presets & Markdown Guidance**: 8 curated role preset chips, custom role naming, and an inline Markdown `system_prompt` editor/preview persisted in SQLite (`budgets.system_prompt`) and automatically injected during orchestration (`orchestrator.py` / `longrun.py`) without affecting the background watchdog compressor.
+- **MiniMax Advisor Mode & Quota Wake Recovery**: Full support for `mcode --advisor` (e.g. `minimax/DeepSeek-Flash$xhigh+minimax/MiniMax-M4` — DeepSeek executes while MiniMax-M4 plans) across Cockpit, menu bar app, CLI (`--advisor`), MCP (`advisor`), and pricing/spec parsers, plus automatic unblocking when `quota-auto-resume/wake` signals recovery after a recharge card or window reset.
 - **Split Cloud CI**: Fast Ubuntu `python-tests` job decoupled from `macos-latest` Swift build & golden tests.
 
 ## Previous Highlights (v0.8.0)
@@ -47,7 +70,7 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
 
 > **完整中文使用说明书**：请参阅 [`docs/USER_GUIDE.md`](docs/USER_GUIDE.md)（含桌面交互、快捷键、HITL、Git Worktree 闭环、MCP、`/swarm`、13 个 CLI 子命令与排查 FAQ）。
 
-## Supported Agent Ecosystem (10 Providers)
+## Supported Agent Ecosystem (11 Providers)
 
 | Agent | ID | Adapter | Default Tier | Quota Source |
 |---|---|---|---|---|
@@ -61,6 +84,7 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
 | **Gemini CLI** | `gemini` | Declarative | Active (when installed) | Plan Budget Presets (`free-50m` / `pro-3e`) |
 | **Aider** | `aider` | Declarative | Active (when installed) | Plan Budget Presets (`std-50m` / `pro-2e`) |
 | **OpenCode** | `opencode` | Declarative | Active (when installed) | Plan Budget Presets (`std-1e` / `pro-5e`) |
+| **Ollama (Local)** | `ollama` | Declarative | Active (when installed) | Zero-Cost Local (`none`) |
 
 > Note on metrics: `scripts/check-usage.py` cross-checks that Swift native readers and an independent Python reader agree **0 mismatch(es)** on local disk log accounting. Plan quota presets and USD cost estimates are clearly labeled as estimates, not official vendor billing.
 
@@ -69,7 +93,7 @@ A lightweight macOS **Menu Bar + Dock Dual-Pane Cockpit** for **Antigravity** de
 Requirements: macOS 14+ (Sonoma or later) and Python 3.9+ (stdlib only; Xcode Command Line Tools required only when building from source).
 
 ### Option 1: Prebuilt Universal Binary DMG (`arm64` + `x86_64`)
-Download `AgentHub-0.8.1-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
+Download `AgentHub-0.10.0-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
 
 ```sh
 xattr -cr /Applications/AgentHub.app
@@ -93,7 +117,9 @@ This generates `providers/registry.json`, builds and installs `/Applications/Age
 ## CLI Highlights
 
 ```sh
+agenthub demo
 agenthub doctor
+agenthub retry-missing <run_id>
 agenthub limits --json
 agenthub provider list
 agenthub provider validate

@@ -37,9 +37,9 @@
   "quota": {
     "type": "plan",
     "presets": [
-      {"id": "pro-3e", "label": "Pro 3亿/周", "unit": "tokens", "period": "week", "limit": 300000000},
-      {"id": "max5-10e", "label": "Max 5x 10亿/周", "unit": "tokens", "period": "week", "limit": 1000000000, "default": true},
-      {"id": "max20-30e", "label": "Max 20x 30亿/周", "unit": "tokens", "period": "week", "limit": 3000000000}
+      {"id": "pro-3e", "label": "Pro · 5h/周", "unit": "tokens", "period": "week", "limit": 100000000, "five_hour_limit": 12000000, "meter": "weighted_tokens"},
+      {"id": "max5-10e", "label": "Max 5x · 5h/周", "unit": "tokens", "period": "week", "limit": 500000000, "five_hour_limit": 60000000, "meter": "weighted_tokens", "default": true},
+      {"id": "max20-30e", "label": "Max 20x · 5h/周", "unit": "tokens", "period": "week", "limit": 2000000000, "five_hour_limit": 240000000, "meter": "weighted_tokens"}
     ]
   },
   "usage": {

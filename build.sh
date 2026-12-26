@@ -37,7 +37,16 @@ fi
 # shellcheck disable=SC2086
 swift build -c release $ARCH_FLAGS --scratch-path "$BUILD_DIR"
 
-BINARY="$(find "$BUILD_DIR" -type f -path '*Products/Release/AgentHub' -perm -111 | head -n 1)"
+# shellcheck disable=SC2086
+BIN_DIR="$(swift build -c release $ARCH_FLAGS --scratch-path "$BUILD_DIR" --show-bin-path 2>/dev/null | tail -n 1 || true)"
+BINARY=""
+if [ -n "$BIN_DIR" ] && [ -x "$BIN_DIR/AgentHub" ]; then
+  BINARY="$BIN_DIR/AgentHub"
+elif [ -x "$BUILD_DIR/release/AgentHub" ]; then
+  BINARY="$BUILD_DIR/release/AgentHub"
+else
+  BINARY="$(find "$BUILD_DIR" -type f \( -path '*Products/Release/AgentHub' -o -path '*/release/AgentHub' \) -perm -111 | head -n 1)"
+fi
 if [ -z "$BINARY" ]; then
   echo "built binary not found under $BUILD_DIR" >&2
   exit 1
@@ -52,6 +61,9 @@ bundle() {
   if [ -f "$ICON_OUT" ]; then
     cp "$ICON_OUT" "$1/Contents/Resources/AppIcon.icns"
   fi
+  if [ -f "packaging/pet-nest.png" ]; then
+    cp "packaging/pet-nest.png" "$1/Contents/Resources/pet-nest.png"
+  fi
   if [ -d hub ]; then
     cp -R hub "$1/Contents/Resources/hub"
     find "$1/Contents/Resources/hub" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
@@ -60,13 +72,33 @@ bundle() {
   if [ -d providers ]; then
     cp -R providers "$1/Contents/Resources/providers"
   fi
-  printf 'APPL????' > "$1/Contents/PkgInfo"
-  SIGN_ID="${AGENTHUB_SIGN_IDENTITY:--}"
-  if [ "$SIGN_ID" = "-" ]; then
-    codesign --force --sign - "$1" 2>/dev/null
-  else
-    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$1"
+  if [ -f VERSION ]; then
+    cp VERSION "$1/Contents/Resources/VERSION"
   fi
+  if [ -n "${AGENTHUB_BUNDLE_PYTHON_DIR:-}" ] && [ -x "${AGENTHUB_BUNDLE_PYTHON_DIR}/bin/python3" ]; then
+    rm -rf "$1/Contents/Resources/python"
+    cp -R "${AGENTHUB_BUNDLE_PYTHON_DIR}" "$1/Contents/Resources/python"
+  fi
+  printf 'APPL????' > "$1/Contents/PkgInfo"
+  if [ -n "${AGENTHUB_SIGN_IDENTITY:-}" ]; then
+    SIGN_ID="$AGENTHUB_SIGN_IDENTITY"
+  elif command -v security >/dev/null 2>&1 && security find-identity -v -p codesigning 2>/dev/null | grep -Fq '"AgentHub Local Dev"'; then
+    SIGN_ID="AgentHub Local Dev"
+  else
+    SIGN_ID="-"
+  fi
+  case "$SIGN_ID" in
+    "-")
+      codesign --force --sign - "$1" 2>/dev/null
+      ;;
+    "Developer ID Application:"*)
+      codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$1"
+      ;;
+    *)
+      codesign --force --deep --sign "$SIGN_ID" "$1"
+      echo "signed bundle with local identity: $SIGN_ID"
+      ;;
+  esac
 }
 
 case "${1:-}" in

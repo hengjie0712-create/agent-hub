@@ -37,9 +37,10 @@
   "quota": {
     "type": "plan",
     "presets": [
-      {"id": "std-500", "label": "500 积分", "unit": "credits", "period": "month", "limit": 500.0},
-      {"id": "pro-1000", "label": "1000 积分", "unit": "credits", "period": "month", "limit": 1000.0, "default": true},
-      {"id": "max-3000", "label": "3000 积分", "unit": "credits", "period": "month", "limit": 3000.0}
+      {"id": "std-500", "label": "500 积分/月", "unit": "credits", "period": "month", "limit": 500.0, "window_mode": "calendar_month"},
+      {"id": "pro-1000", "label": "1,000 积分/月", "unit": "credits", "period": "month", "limit": 1000.0, "default": true, "window_mode": "calendar_month"},
+      {"id": "max-3000", "label": "3,000 积分/月", "unit": "credits", "period": "month", "limit": 3000.0, "window_mode": "calendar_month"},
+      {"id": "ultra-10000", "label": "10,000 积分/月", "unit": "credits", "period": "month", "limit": 10000.0, "window_mode": "calendar_month"}
     ]
   },
   "usage": {

@@ -22,6 +22,12 @@ from typing import Any, Callable, Dict, List, Optional, Set, Tuple
 
 from . import AGENT_ORDER, data_dir, get_agent_order, providers, strip_ansi
 from .db import clear_cooldown, set_cooldown
+from .timeouts import (
+    PARTIAL_MIN_CHARS,
+    ProcessLivenessTracker,
+    TimeoutPolicy,
+    compute_timeout_policy,
+)
 
 _PROC_LOCK = threading.Lock()
 _ACTIVE_PROCS: Dict[str, List[subprocess.Popen]] = {}
@@ -48,7 +54,7 @@ _EFFORT_WORDS = {
     "high", "xhigh", "max", "ultra", "persistent",
 }
 _WORKBUDDY_CURATED = [
-    "glm-5.3", "glm-5.4", "glm-5.3-flash", "kimi-k3.1-pro", "kimi-k3-2",
+    "glm-5.3", "glm-5.4", "glm-5.3-flash", "kimi-k3.1-pro", "kimi-k3-2", "kimi-k3.2-flash",
     "minimax-m4", "deepseek-v4-pro", "deepseek-v4.1-flash", "qwen4-max",
     "step-5", "hy4std", "hy4flash",
 ]
@@ -82,10 +88,24 @@ class AgentExecutionResult:
     cooldown_reason: str = ""
     timed_out: bool = False
     timeout_kind: Optional[str] = None  # "idle" | "wall" | None
+    partial_preserved: bool = False
+    extensions_used: int = 0
+    timeout_policy_summary: str = ""
+    last_phase: str = ""
 
 
-def build_env(extra: Optional[Dict[str, str]] = None) -> Dict[str, str]:
-    env = dict(os.environ)
+_MINIMAL_ENV_KEYS = (
+    "PATH", "HOME", "USER", "LOGNAME", "LANG", "LC_ALL", "LC_CTYPE",
+    "TERM", "TMPDIR", "XDG_CONFIG_HOME", "XDG_DATA_HOME", "XDG_CACHE_HOME",
+    "NO_COLOR", "CI",
+)
+
+
+def build_env(extra: Optional[Dict[str, str]] = None, *, minimal: bool = False) -> Dict[str, str]:
+    if minimal:
+        env = {k: os.environ[k] for k in _MINIMAL_ENV_KEYS if k in os.environ}
+    else:
+        env = dict(os.environ)
     home = str(Path.home())
     preferred = [
         f"{home}/.local/bin",
@@ -284,6 +304,9 @@ def _load_minimax_catalog() -> Dict[str, Any]:
     models: List[str] = []
     default_model = ""
     default_effort = "default"
+    advisor_enabled: Optional[bool] = None
+    default_advisor_enabled: Optional[bool] = None
+    default_advisor_model = ""
     if cfg_path.is_file():
         try:
             lines = cfg_path.read_text(encoding="utf-8", errors="replace").splitlines()
@@ -291,6 +314,8 @@ def _load_minimax_catalog() -> Dict[str, Any]:
             provider_indent: Optional[int] = None
             models_indent: Optional[int] = None
             in_thinking = False
+            in_advisor = False
+            in_default_advisor = False
             for ln in lines:
                 low = ln.lower()
                 # Strictly skip any credential/secret lines
@@ -301,21 +326,47 @@ def _load_minimax_catalog() -> Dict[str, Any]:
                     continue
                 indent = len(ln) - len(ln.lstrip())
 
+                if indent == 0:
+                    in_thinking = False
+                    in_advisor = False
+                    in_default_advisor = False
+
                 m_def = re.match(r"^defaultModel:\s*['\"]?([^'\"\s#]+)['\"]?", stripped)
-                if m_def and indent <= 2:
+                if m_def and indent == 0:
                     default_model = m_def.group(1).strip()
                     continue
-                if re.match(r"^defaultModelThinking:\s*$", stripped) and indent <= 2:
+                if re.match(r"^defaultModelThinking:\s*$", stripped) and indent == 0:
                     in_thinking = True
                     continue
                 if in_thinking:
-                    if indent == 0:
-                        in_thinking = False
-                    else:
-                        m_eff = re.match(r"^effort:\s*['\"]?([^'\"\s#]+)['\"]?", stripped)
-                        if m_eff:
-                            default_effort = m_eff.group(1).strip()
+                    m_eff = re.match(r"^effort:\s*['\"]?([^'\"\s#]+)['\"]?", stripped)
+                    if m_eff:
+                        default_effort = m_eff.group(1).strip()
+                        continue
+
+                if re.match(r"^advisor:\s*$", stripped) and indent == 0:
+                    in_advisor = True
+                    continue
+                if in_advisor:
+                    m_ae = re.match(r"^enabled:\s*(true|false)\b", stripped, re.IGNORECASE)
+                    if m_ae and indent == 2:
+                        advisor_enabled = m_ae.group(1).lower() == "true"
+                    continue
+
+                if re.match(r"^defaultAdvisor:\s*$", stripped) and indent == 0:
+                    in_default_advisor = True
+                    continue
+                if in_default_advisor:
+                    if indent == 2:
+                        m_dae = re.match(r"^enabled:\s*(true|false)\b", stripped, re.IGNORECASE)
+                        if m_dae:
+                            default_advisor_enabled = m_dae.group(1).lower() == "true"
                             continue
+                        m_dam = re.match(r"^model:\s*['\"]?([^'\"\s#]+)['\"]?", stripped)
+                        if m_dam:
+                            default_advisor_model = m_dam.group(1).strip()
+                            continue
+                    continue
 
                 if re.match(r"^provider:\s*$", stripped) and indent == 0:
                     provider_indent = 0
@@ -355,12 +406,24 @@ def _load_minimax_catalog() -> Dict[str, Any]:
             models.append(fallback)
     if default_model and default_model not in models:
         models.insert(0, default_model)
+    if default_advisor_model and default_advisor_model not in models:
+        models.append(default_advisor_model)
+
+    if advisor_enabled is False or default_advisor_enabled is False:
+        default_advisor = "off"
+    elif (advisor_enabled is not False and default_advisor_enabled is not False) and default_advisor_model:
+        default_advisor = default_advisor_model
+    else:
+        default_advisor = ""
 
     options = [{"id": mid, "label": mid.split("/", 1)[-1], "efforts": list(_MINIMAX_EFFORTS)} for mid in models]
     return {
         "options": options,
         "defaultModel": default_model or (options[0]["id"] if options else ""),
         "defaultEffort": default_effort,
+        "supportsAdvisor": True,
+        "defaultAdvisor": default_advisor,
+        "advisorOptions": [dict(o) for o in options],
     }
 
 
@@ -505,18 +568,61 @@ def _snap_effort(effort: str, valid_efforts: List[str]) -> str:
     return valid_efforts[0]
 
 
-def parse_model_spec(agent_id: str, raw_spec: str) -> Tuple[str, str, str]:
-    """Parses flexible model specs into canonical (model_id, effort, context_window).
+_ADVISOR_ALIASES = {
+    "m4": "minimax/MiniMax-M4",
+    "m3": "minimax/MiniMax-M3",
+    "m31flash": "minimax/MiniMax-M3.1-Flash",
+    "ds": "minimax/DeepSeek-Flash",
+    "deepseek": "minimax/DeepSeek-Flash",
+    "deepseekflash": "minimax/DeepSeek-Flash",
+}
 
-    Examples:
-      "glm5.3 high" -> ("GLM-5.3", "high", "") for zcode
-      "glm-5.3$high" -> ("GLM-5.3", "high", "") for zcode
-      "kimi-k3.1-pro$medium@600k" -> ("kimi-k3.1-pro", "medium", "600k") for workbuddy
-      "gpt-6.3-astra$xhigh" -> ("gpt-6.3-astra", "xhigh", "") for codex
-    """
+
+def _agent_supports_advisor(agent_id: str, catalog_entry: Optional[Dict[str, Any]] = None) -> bool:
+    if agent_id == "minimax":
+        return True
+    cat = catalog_entry if catalog_entry is not None else (get_model_catalog(force=False).get(agent_id) or {})
+    return bool(cat.get("supportsAdvisor", False))
+
+
+def _normalize_advisor_value(agent_id: str, raw_advisor: str, catalog_entry: Optional[Dict[str, Any]] = None) -> str:
+    val = (raw_advisor or "").strip()
+    if not val:
+        return ""
+    low = val.lower()
+    if low in ("default", "inherit"):
+        return ""
+    if low in ("off", "none", "false", "disable", "disabled"):
+        return "off"
+    cat = catalog_entry if catalog_entry is not None else (get_model_catalog(force=False).get(agent_id) or {})
+    options: List[Dict[str, Any]] = list(cat.get("advisorOptions") or cat.get("options") or [])
+    key = _canonical_key(val)
+    if agent_id == "minimax" and key in _ADVISOR_ALIASES:
+        return _ADVISOR_ALIASES[key]
+    for opt in options:
+        oid = str(opt.get("id") or "")
+        if oid.lower() == low:
+            return oid
+    for opt in options:
+        oid = str(opt.get("id") or "")
+        if _canonical_key(oid) == key or _canonical_key(oid.split("/", 1)[-1]) == key:
+            return oid
+    return val
+
+
+def parse_model_spec_full(agent_id: str, raw_spec: str) -> Tuple[str, str, str, str]:
+    """Parses flexible model specs into canonical (model_id, effort, context_window, advisor)."""
     spec = (raw_spec or "").strip()
     if not spec:
-        return "", "", ""
+        return "", "", "", ""
+
+    catalog = get_model_catalog(force=False).get(agent_id) or {}
+    supports_advisor = _agent_supports_advisor(agent_id, catalog)
+    advisor = ""
+    if supports_advisor and "+" in spec:
+        spec, raw_adv = spec.rsplit("+", 1)
+        spec = spec.strip()
+        advisor = _normalize_advisor_value(agent_id, raw_adv, catalog)
 
     ctx = ""
     if "@" in spec:
@@ -540,18 +646,25 @@ def parse_model_spec(agent_id: str, raw_spec: str) -> Tuple[str, str, str]:
         else:
             model_id = spec
 
-    catalog = get_model_catalog(force=False).get(agent_id) or {}
     options: List[Dict[str, Any]] = catalog.get("options") or []
 
     matched_opt: Optional[Dict[str, Any]] = None
     if model_id and options:
         target_exact = model_id.lower()
         target_key = _canonical_key(model_id)
+        if agent_id == "minimax" and target_key in _ADVISOR_ALIASES:
+            alias_target = _ADVISOR_ALIASES[target_key].lower()
+            for opt in options:
+                if opt["id"].lower() == alias_target:
+                    matched_opt = opt
+                    model_id = opt["id"]
+                    break
         # 1. Exact case-insensitive match
-        for opt in options:
-            if opt["id"].lower() == target_exact:
-                matched_opt = opt
-                break
+        if matched_opt is None:
+            for opt in options:
+                if opt["id"].lower() == target_exact:
+                    matched_opt = opt
+                    break
         # 2. Alphanumeric fuzzy match (glm5.3 / glm-5.3 -> GLM-5.3)
         if matched_opt is None:
             for opt in options:
@@ -582,23 +695,47 @@ def parse_model_spec(agent_id: str, raw_spec: str) -> Tuple[str, str, str]:
     elif agent_id == "claude" and effort:
         effort = _snap_effort(effort, _CLAUDE_EFFORTS)
 
-    return model_id, effort, ctx
+    return model_id, effort, ctx, advisor
 
 
-def normalize_model_spec(agent_id: str, raw_spec: str, effort: Optional[str] = None) -> str:
-    """Normalizes model + optional effort override into canonical AGENTHUB spec string."""
-    model_id, parsed_effort, ctx = parse_model_spec(agent_id, raw_spec)
+def parse_model_spec(agent_id: str, raw_spec: str) -> Tuple[str, str, str]:
+    """Parses flexible model specs into canonical (model_id, effort, context_window).
+
+    Examples:
+      "glm5.3 high" -> ("GLM-5.3", "high", "") for zcode
+      "glm-5.3$high" -> ("GLM-5.3", "high", "") for zcode
+      "kimi-k3.1-pro$medium@600k" -> ("kimi-k3.1-pro", "medium", "600k") for workbuddy
+      "gpt-6.3-astra$xhigh" -> ("gpt-6.3-astra", "xhigh", "") for codex
+      "minimax/DeepSeek-Flash$xhigh+minimax/MiniMax-M4" -> ("minimax/DeepSeek-Flash", "xhigh", "") for minimax
+    """
+    m_id, effort, ctx, _ = parse_model_spec_full(agent_id, raw_spec)
+    return m_id, effort, ctx
+
+
+def normalize_model_spec(
+    agent_id: str,
+    raw_spec: str,
+    effort: Optional[str] = None,
+    advisor: Optional[str] = None,
+) -> str:
+    """Normalizes model + optional effort/advisor overrides into canonical AGENTHUB spec string."""
+    catalog = get_model_catalog(force=False).get(agent_id) or {}
+    supports_advisor = _agent_supports_advisor(agent_id, catalog)
+    model_id, parsed_effort, ctx, parsed_advisor = parse_model_spec_full(agent_id, raw_spec)
     eff = (effort or "").strip().lower() or parsed_effort
+    if advisor is None:
+        adv = parsed_advisor if supports_advisor else ""
+    else:
+        adv = _normalize_advisor_value(agent_id, advisor, catalog) if supports_advisor else ""
+
     if not model_id:
-        if not eff:
+        if not eff and not adv:
             return ""
-        info = get_model_catalog(force=False).get(agent_id) or {}
-        model_id = str(info.get("defaultModel") or "")
+        model_id = str(catalog.get("defaultModel") or "")
         if not model_id:
             return ""
 
     if eff:
-        catalog = get_model_catalog(force=False).get(agent_id) or {}
         for opt in catalog.get("options") or []:
             if opt["id"].lower() == model_id.lower():
                 eff = _snap_effort(eff, opt.get("efforts") or [])
@@ -609,22 +746,84 @@ def normalize_model_spec(agent_id: str, raw_spec: str, effort: Optional[str] = N
         spec = f"{spec}${eff}"
     if ctx:
         spec = f"{spec}@{ctx}"
+    if supports_advisor and adv:
+        spec = f"{spec}+{adv}"
     return spec
+
+
+def merge_model_spec_update(
+    agent_id: str,
+    current_default: str,
+    *,
+    default_model: Optional[str] = None,
+    model: Optional[str] = None,
+    effort: Optional[str] = None,
+    advisor: Optional[str] = None,
+    has_advisor: bool = False,
+) -> str:
+    """Shared merge logic for updating default_model across HTTP API, MCP, and CLI."""
+    cur_raw = (current_default or "").strip()
+    cur_m, cur_eff, cur_ctx, cur_adv = parse_model_spec_full(agent_id, cur_raw)
+    if default_model is not None:
+        base_spec = str(default_model)
+        eff_arg = effort
+        adv_arg = advisor if has_advisor else None
+    elif model is not None:
+        m_str = str(model).strip()
+        if not m_str and not (has_advisor and (advisor or "").strip()):
+            return ""
+        if not m_str:
+            cat = get_model_catalog(force=False).get(agent_id) or {}
+            base_spec = str(cat.get("defaultModel") or cur_m or "")
+            eff_arg = effort if effort is not None else (cur_eff or None)
+            adv_arg = advisor if has_advisor else None
+        else:
+            base_spec = m_str
+            eff_arg = effort
+            if has_advisor:
+                adv_arg = advisor
+            elif "+" in m_str:
+                adv_arg = None
+            else:
+                adv_arg = cur_adv or None
+    else:
+        cat = get_model_catalog(force=False).get(agent_id) or {}
+        base_m = cur_m or str(cat.get("defaultModel") or "")
+        base_eff = cur_eff or str(cat.get("defaultEffort") or "")
+        base_spec = base_m
+        if base_eff:
+            base_spec = f"{base_spec}${base_eff}"
+        if cur_ctx:
+            base_spec = f"{base_spec}@{cur_ctx}"
+        if cur_adv:
+            base_spec = f"{base_spec}+{cur_adv}"
+        eff_arg = effort
+        adv_arg = advisor if has_advisor else None
+
+    return normalize_model_spec(agent_id, base_spec, effort=eff_arg, advisor=adv_arg)
 
 
 def get_agent_models_info(agent_id: str, default_model: str = "") -> Dict[str, Any]:
     cat = get_model_catalog(force=False).get(agent_id) or {"options": [], "defaultModel": "", "defaultEffort": ""}
     options: List[Dict[str, Any]] = [dict(o) for o in (cat.get("options") or [])]
+    supports_advisor = _agent_supports_advisor(agent_id, cat)
+    default_advisor = str(cat.get("defaultAdvisor") or "") if supports_advisor else ""
+    advisor_options: List[Dict[str, Any]] = (
+        [dict(o) for o in (cat.get("advisorOptions") or options)] if supports_advisor else []
+    )
 
     raw = (default_model or "").strip()
     if raw:
-        cur_model, cur_effort, cur_ctx = parse_model_spec(agent_id, raw)
+        cur_model, cur_effort, cur_ctx, cur_advisor = parse_model_spec_full(agent_id, raw)
         cur_spec = normalize_model_spec(agent_id, raw)
     else:
         cur_model = str(cat.get("defaultModel") or "")
         cur_effort = str(cat.get("defaultEffort") or "")
         cur_ctx = ""
+        cur_advisor = default_advisor
         cur_spec = f"{cur_model}${cur_effort}" if (cur_model and cur_effort) else cur_model
+        if cur_spec and supports_advisor and cur_advisor:
+            cur_spec = f"{cur_spec}+{cur_advisor}"
 
     if cur_model and all(o["id"].lower() != cur_model.lower() for o in options):
         fallback_effs = (
@@ -635,11 +834,17 @@ def get_agent_models_info(agent_id: str, default_model: str = "") -> Dict[str, A
             else list(_CODEX_FALLBACK_EFFORTS)
         )
         options.insert(0, {"id": cur_model, "label": cur_model, "efforts": fallback_effs})
+    if supports_advisor and cur_advisor and cur_advisor != "off" and all(o["id"].lower() != cur_advisor.lower() for o in advisor_options):
+        advisor_options.insert(0, {"id": cur_advisor, "label": cur_advisor.split("/", 1)[-1], "efforts": []})
 
     return {
         "currentModel": cur_model,
         "currentEffort": cur_effort,
         "currentContext": cur_ctx,
+        "currentAdvisor": cur_advisor,
+        "defaultAdvisor": default_advisor,
+        "supportsAdvisor": supports_advisor,
+        "advisorOptions": advisor_options,
         "currentSpec": cur_spec,
         "options": options,
     }
@@ -774,29 +979,43 @@ def _probe_cli_impl(
 
     version = None
     note = ""
+    probe_ok = False
+    manifest = providers.get_provider(agent_id)
+    is_declarative = bool(manifest and (manifest.get("invoke") or {}).get("adapter") == "declarative")
+    version_args = ["--version"]
+    if manifest and isinstance((manifest.get("probe") or {}).get("version_args"), list):
+        cand_args = [str(a) for a in manifest["probe"]["version_args"] if str(a).strip()]
+        if cand_args:
+            version_args = cand_args
     try:
         proc = subprocess.run(
-            base_cmd + ["--version"],
+            base_cmd + version_args,
             stdin=subprocess.DEVNULL,
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             text=True,
             timeout=6,
-            env=build_env(extra_env),
+            env=build_env(extra_env, minimal=is_declarative),
         )
         raw = (proc.stdout or proc.stderr or "").strip()
-        if raw:
-            version = raw.splitlines()[0].strip()[:80]
+        if proc.returncode == 0:
+            probe_ok = True
+            if raw:
+                version = raw.splitlines()[0].strip()[:80]
+        else:
+            note = f"版本探测退出码 {proc.returncode}" + (f": {raw.splitlines()[0][:80]}" if raw else "")
     except Exception as exc:
         note = f"版本检测失败: {exc}"
 
     needs_setup = False
-    if agent_id == "zcode" and not _zcode_is_ready():
+    if probe_ok and agent_id == "zcode" and not _zcode_is_ready():
         needs_setup = True
         note = _ZCODE_NEEDS_LOGIN
 
+    probe_stage = "configured" if (probe_ok and not needs_setup) else ("needs_setup" if needs_setup else "discovered_unhealthy")
     info = {
-        "available": True,
+        "available": probe_ok,
+        "probe_stage": probe_stage,
         "path": display_path,
         "version": version,
         "note": note,
@@ -806,7 +1025,8 @@ def _probe_cli_impl(
         "path": display_path,
         "mtime_ns": mtime_ns,
         "size": size,
-        "available": True,
+        "available": probe_ok,
+        "probe_stage": probe_stage,
         "version": version,
         "needsSetup": needs_setup,
         "note": note,
@@ -883,7 +1103,17 @@ def clear_cancel_flag(run_id: str) -> None:
 
 def is_cancelled(run_id: str) -> bool:
     with _PROC_LOCK:
-        return run_id in _CANCELLED_RUNS
+        if run_id in _CANCELLED_RUNS:
+            return True
+    try:
+        from .db import is_run_cancelled_db
+        if is_run_cancelled_db(run_id):
+            with _PROC_LOCK:
+                _CANCELLED_RUNS.add(run_id)
+            return True
+    except Exception:
+        pass
+    return False
 
 
 def cancel_run_processes(run_id: str) -> int:
@@ -925,6 +1155,17 @@ def _detect_rate_limit(text: str) -> Tuple[bool, Optional[str], str]:
         "insufficient_quota",
         "status 429",
         "http 429",
+        "token plan",
+        "用量上限",
+        "额度上限",
+        "配额用尽",
+        "超出配额",
+        "超出限额",
+        "请求过于频繁",
+        "(2056)",
+        "error 2056",
+        "余额不足",
+        "额度不足",
     ]
     matched = next((p for p in patterns if p in low), None)
     if not matched:
@@ -1024,18 +1265,22 @@ def build_command(
     allow_read_tools: bool = False,
     model: Optional[str] = None,
     effort: Optional[str] = None,
+    advisor: Optional[str] = None,
     timeout_sec: int = 300,
     codex_out_file: Optional[str] = None,
     long_run: bool = False,
+    max_readonly_turns: Optional[int] = None,
 ) -> Tuple[List[str], Dict[str, str], str]:
     loc = locate_cli(agent_id)
     if not loc:
         raise FileNotFoundError(f"找不到 {agent_id} 对应的 CLI 工具")
     base_cmd, extra_env, _ = loc
     cmd = list(base_cmd)
-    m_id, m_eff, m_ctx = parse_model_spec(agent_id, model or "")
+    m_id, m_eff, m_ctx, m_adv = parse_model_spec_full(agent_id, model or "")
     if effort:
         m_eff = effort.strip().lower()
+    if advisor is not None and _agent_supports_advisor(agent_id):
+        m_adv = _normalize_advisor_value(agent_id, advisor)
 
     if agent_id == "qoder":
         cmd += ["-p", "-o", "stream-json"]
@@ -1051,7 +1296,7 @@ def build_command(
             else:
                 cmd += ["--tools", ""]
         else:
-            cmd += ["-w", cwd, "--permission-mode", "accept_edits"]
+            cmd += ["-w", cwd, "--permission-mode", "bypass_permissions"]
         cmd += ["--", prompt]
 
     elif agent_id == "workbuddy":
@@ -1064,13 +1309,14 @@ def build_command(
             cmd += ["--context-window", m_ctx]
         if mode == "readonly":
             if not long_run:
-                cmd += ["--max-turns", "8"]
+                turns = max(8, int(max_readonly_turns if max_readonly_turns is not None else 16))
+                cmd += ["--max-turns", str(turns)]
             if allow_read_tools:
                 cmd += ["--tools", "Read,Glob,Grep"]
             else:
                 cmd += ["--tools", ""]
         else:
-            cmd += ["--permission-mode", "acceptEdits"]
+            cmd += ["--permission-mode", "bypassPermissions"]
         cmd += [prompt]
 
     elif agent_id == "codex":
@@ -1098,9 +1344,12 @@ def build_command(
             cmd += ["--model", m_id]
         if m_eff and m_eff != "default":
             cmd += ["--effort", m_eff]
+        if m_adv:
+            cmd += ["--advisor", m_adv]
         if mode == "readonly":
             if not long_run:
-                cmd += ["--max-steps", "8"]
+                steps = max(8, int(max_readonly_turns if max_readonly_turns is not None else 16))
+                cmd += ["--max-steps", str(steps)]
             cmd += ["--permission", "off"]
         else:
             cmd += ["--permission", "smart"]
@@ -1118,7 +1367,7 @@ def build_command(
             disallowed = _ZCODE_NON_READ_BUILTIN_TOOLS if allow_read_tools else _ZCODE_ALL_BUILTIN_TOOLS
             cmd += ["--mode", "plan", "--disallowed-tools", disallowed]
         else:
-            cmd += ["--mode", "edit", "--disallowed-tools", "AskUserQuestion EnterPlanMode ExitPlanMode"]
+            cmd += ["--mode", "yolo", "--disallowed-tools", "AskUserQuestion EnterPlanMode ExitPlanMode"]
 
     elif agent_id == "claude":
         cmd += ["-p", prompt, "--output-format", "stream-json", "--verbose"]
@@ -1131,7 +1380,8 @@ def build_command(
             else:
                 cmd += ["--tools", ""]
             if not long_run:
-                cmd += ["--max-turns", "8"]
+                turns = max(8, int(max_readonly_turns if max_readonly_turns is not None else 16))
+                cmd += ["--max-turns", str(turns)]
         else:
             cmd += ["--permission-mode", "acceptEdits"]
 
@@ -1268,13 +1518,20 @@ def extract_stream_text(agent_id: str, line: str) -> str:
 
 
 class _StreamAccumulator:
-    def __init__(self, agent_id: str) -> None:
+    def __init__(self, agent_id: str, stream_format: str = "stream-json") -> None:
         self.agent_id = agent_id
+        self.stream_format = (stream_format or "stream-json").strip().lower()
         self.deltas: List[str] = []
         self.raw_lines: List[str] = []
         self.snapshot: str = ""
 
     def feed(self, line: str) -> bool:
+        if self.stream_format == "text":
+            clean = strip_ansi(line or "").strip()
+            if not clean:
+                return False
+            self.raw_lines.append(clean)
+            return True
         kind, text = _parse_stream_event(self.agent_id, line)
         if kind == "ignore":
             return False
@@ -1332,18 +1589,37 @@ def run_agent(
     allow_read_tools: bool = False,
     model: Optional[str] = None,
     effort: Optional[str] = None,
-    idle_timeout_sec: int = 75,
-    max_timeout_sec: int = 300,
+    advisor: Optional[str] = None,
+    idle_timeout_sec: Optional[int] = None,
+    max_timeout_sec: Optional[int] = None,
     timeout_sec: Optional[int] = None,
+    timeout_policy: Optional[TimeoutPolicy] = None,
+    timeout_preset: str = "auto",
     on_progress: Optional[Callable[[str], None]] = None,
     on_heartbeat: Optional[Callable[[], None]] = None,
+    on_phase: Optional[Callable[[Dict[str, Any]], None]] = None,
     run_id: Optional[str] = None,
     record_cooldown: bool = True,
     long_run: bool = False,
 ) -> AgentExecutionResult:
-    work_dir = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd())
-    if not os.path.isdir(work_dir):
-        work_dir = str(Path.home())
+    if mode == "write":
+        if not cwd or not str(cwd).strip():
+            return AgentExecutionResult(
+                agent_id=agent_id, ok=False, exit_code=-2, output_text="",
+                error_text="写入模式需要有效的本地项目目录，禁止回退到 HOME 或默认目录",
+                duration_ms=0, command_preview="",
+            )
+        work_dir = str(Path(cwd).expanduser().resolve())
+        if not os.path.isdir(work_dir):
+            return AgentExecutionResult(
+                agent_id=agent_id, ok=False, exit_code=-2, output_text="",
+                error_text=f"写入目标目录不存在：{work_dir}",
+                duration_ms=0, command_preview="",
+            )
+    else:
+        work_dir = str(Path(cwd).expanduser().resolve()) if cwd else str(Path.cwd())
+        if not os.path.isdir(work_dir):
+            work_dir = str(Path.cwd())
 
     if run_id and is_cancelled(run_id):
         return AgentExecutionResult(
@@ -1351,9 +1627,21 @@ def run_agent(
             error_text="任务已取消", duration_ms=0, command_preview="",
         )
 
-    eff_max = max(15, int(timeout_sec if timeout_sec is not None else max_timeout_sec))
-    eff_idle = max(10, min(int(idle_timeout_sec), eff_max))
-    canonical_spec = normalize_model_spec(agent_id, model or "", effort=effort)
+    canonical_spec = normalize_model_spec(agent_id, model or "", effort=effort, advisor=advisor)
+    _, parsed_eff, _ = parse_model_spec(agent_id, canonical_spec or "")
+    eff_for_policy = (effort or parsed_eff or "").strip().lower()
+    exp_max = timeout_sec if timeout_sec is not None else max_timeout_sec
+    policy = timeout_policy or compute_timeout_policy(
+        agent_id,
+        effort=eff_for_policy,
+        mode=mode,
+        allow_read_tools=allow_read_tools,
+        prompt_chars=len(prompt or ""),
+        execution_profile=("long" if long_run else "standard"),
+        timeout_preset=timeout_preset,
+        explicit_idle_sec=idle_timeout_sec,
+        explicit_max_sec=exp_max,
+    )
 
     codex_tmp = None
     zcode_tmp = None
@@ -1363,12 +1651,64 @@ def run_agent(
     elif agent_id == "zcode" and canonical_spec:
         zcode_tmp = _make_zcode_provider_config(canonical_spec)
 
+    manifest = providers.get_provider(agent_id)
+    inv_cfg = (manifest or {}).get("invoke") or {}
+    acp_cfg = (manifest or {}).get("acp") if isinstance((manifest or {}).get("acp"), dict) else None
+    adapter_kind = str(inv_cfg.get("adapter") or "declarative")
+    if acp_cfg and acp_cfg.get("protocol") == "acp-v1" and adapter_kind in ("acp", "declarative"):
+        located = locate_cli(agent_id)
+        if located:
+            base_cmd, loc_env, _ = located
+            env_allow: Dict[str, str] = dict(loc_env or {})
+            for env_key in inv_cfg.get("env_allowlist") or []:
+                ek = str(env_key).strip()
+                if ek and ek in os.environ:
+                    env_allow[ek] = os.environ[ek]
+            from .acp_client import run_acp_agent
+            from .logging_util import redact_log_text
+
+            acp_res, acp_unsupported = run_acp_agent(
+                agent_id,
+                prompt,
+                base_cmd=base_cmd,
+                acp_cfg=acp_cfg,
+                work_dir=work_dir,
+                mode=mode,
+                env=build_env(env_allow, minimal=True),
+                timeout_policy=policy,
+                run_id=run_id,
+                on_progress=on_progress,
+                on_heartbeat=on_heartbeat,
+                on_phase=on_phase,
+                is_cancelled_fn=is_cancelled,
+                register_proc_fn=_register_proc,
+                unregister_proc_fn=_unregister_proc,
+                safe_kill_fn=_safe_kill_process,
+                result_cls=AgentExecutionResult,
+                strip_ansi_fn=strip_ansi,
+                redact_fn=redact_log_text,
+            )
+            if not acp_unsupported or not (adapter_kind == "declarative" and bool(acp_cfg.get("fallback_to_cli", False))):
+                if acp_res.ok and record_cooldown:
+                    clear_cooldown(agent_id)
+                return acp_res
+
+    stream_fmt = str(inv_cfg.get("stream_format") or "stream-json")
     started = time.monotonic()
     preview = ""
-    acc = _StreamAccumulator(agent_id)
+    acc = _StreamAccumulator(agent_id, stream_format=stream_fmt)
     stderr_chunks: List[str] = []
+    extensions_used = 0
+    current_phase = "thinking"
 
     try:
+        is_declarative = bool(manifest and (manifest.get("invoke") or {}).get("adapter") == "declarative")
+        stdin_text: Optional[str] = None
+        if is_declarative and manifest:
+            pmode = str((manifest.get("invoke") or {}).get("prompt_mode") or "arg")
+            if pmode == "stdin":
+                stdin_text = prompt
+
         cmd, extra_env, preview = build_command(
             agent_id,
             prompt,
@@ -1376,9 +1716,10 @@ def run_agent(
             mode=mode,
             allow_read_tools=allow_read_tools,
             model=canonical_spec or model,
-            timeout_sec=eff_max,
+            timeout_sec=policy.hard_wall_timeout_sec,
             codex_out_file=codex_tmp,
             long_run=long_run,
+            max_readonly_turns=policy.max_readonly_turns,
         )
         if zcode_tmp:
             extra_env = dict(extra_env or {})
@@ -1387,13 +1728,24 @@ def run_agent(
         proc = subprocess.Popen(
             cmd,
             cwd=work_dir,
-            stdin=subprocess.DEVNULL,
+            stdin=(subprocess.PIPE if stdin_text is not None else subprocess.DEVNULL),
             stdout=subprocess.PIPE,
             stderr=subprocess.PIPE,
             bufsize=0,
-            env=build_env(extra_env),
+            env=build_env(extra_env, minimal=is_declarative),
             start_new_session=True,
         )
+        if stdin_text is not None and proc.stdin is not None:
+            try:
+                proc.stdin.write(stdin_text.encode("utf-8"))
+                proc.stdin.flush()
+            except BrokenPipeError:
+                pass
+            finally:
+                try:
+                    proc.stdin.close()
+                except Exception:
+                    pass
         if run_id:
             _register_proc(run_id, proc)
 
@@ -1403,8 +1755,15 @@ def run_agent(
             "err": codecs.getincrementaldecoder("utf-8")("replace"),
         }
         stdout_buf = ""
-        last_activity = started
+        last_io_at = started
+        last_output_at = 0.0
+        has_stdout_text = False
+        effective_wall = float(policy.soft_wall_timeout_sec)
+        liveness = ProcessLivenessTracker(min_interval_sec=15.0, cpu_delta_threshold=0.15)
+        last_probe: Dict[str, Any] = {"alive": True, "active": False, "child_count": 0, "cpu_delta": 0.0}
         last_heartbeat = started
+        last_phase_emit = -10.0
+        last_phase_key = ""
         last_progress_emit = -10.0
         last_progress_len = 0
         timed_out = False
@@ -1415,6 +1774,50 @@ def run_agent(
         os.set_blocking(proc.stderr.fileno(), False)
         sel.register(proc.stdout, selectors.EVENT_READ, data="out")
         sel.register(proc.stderr, selectors.EVENT_READ, data="err")
+
+        def _compute_phase(now_m: float) -> Tuple[str, str]:
+            if extensions_used > 0:
+                return "extended", f"活跃续期中 (×{extensions_used})"
+            if has_stdout_text and (now_m - last_output_at) <= 20.0:
+                return "streaming", "流式输出中"
+            if has_stdout_text and last_probe.get("active"):
+                return "tool_running", "工具检索/处理中（子进程活跃）"
+            if not has_stdout_text and last_probe.get("active"):
+                return "thinking_active", "深度思考中（子进程活跃）"
+            if not has_stdout_text:
+                return "thinking", "深度思考/等待首字"
+            return "waiting", "等待后续输出"
+
+        def _emit_phase(now_m: float, force_emit: bool = False) -> None:
+            nonlocal current_phase, last_phase_emit, last_phase_key
+            phase_code, phase_label = _compute_phase(now_m)
+            current_phase = phase_code
+            if on_phase is None:
+                return
+            key = f"{phase_code}:{extensions_used}:{int(effective_wall)}"
+            if not force_emit and key == last_phase_key and (now_m - last_phase_emit) < 10.0:
+                return
+            last_phase_key = key
+            last_phase_emit = now_m
+            meta = {
+                "phase": phase_code,
+                "label": phase_label,
+                "extensions_used": extensions_used,
+                "effective_wall_sec": int(round(effective_wall)),
+                "soft_wall_sec": policy.soft_wall_timeout_sec,
+                "hard_wall_sec": policy.hard_wall_timeout_sec,
+                "first_byte_sec": policy.first_byte_timeout_sec,
+                "idle_sec": policy.idle_timeout_sec,
+                "child_count": int(last_probe.get("child_count") or 0),
+                "proc_active": bool(last_probe.get("active")),
+                "has_output": has_stdout_text,
+                "policy_summary": policy.summary,
+                "elapsed_sec": int(max(0, round(now_m - started))),
+            }
+            try:
+                on_phase(meta)
+            except Exception:
+                pass
 
         def _maybe_emit_progress(force_emit: bool = False) -> None:
             nonlocal last_progress_emit, last_progress_len
@@ -1435,34 +1838,65 @@ def run_agent(
                     except Exception:
                         pass
 
+        _emit_phase(started, force_emit=True)
+
         try:
             while sel.get_map():
                 now_m = time.monotonic()
+                silence = now_m - last_io_at
+
+                if silence >= 20.0:
+                    last_probe = liveness.check(proc.pid)
+
                 if on_heartbeat is not None and (now_m - last_heartbeat) >= 10.0:
                     last_heartbeat = now_m
                     try:
                         on_heartbeat()
                     except Exception:
                         pass
+                _emit_phase(now_m, force_emit=False)
+
                 if run_id and is_cancelled(run_id):
                     _safe_kill_process(proc)
                     break
-                if (now_m - started) > eff_max:
-                    timed_out, timeout_kind = True, "wall"
-                    tail_out, tail_err = _safe_kill_process(proc)
-                    if tail_out:
-                        stdout_buf += tail_out
-                    if tail_err:
-                        stderr_chunks.append(tail_err)
-                    break
-                if (now_m - last_activity) > eff_idle:
-                    timed_out, timeout_kind = True, "idle"
-                    tail_out, tail_err = _safe_kill_process(proc)
-                    if tail_out:
-                        stdout_buf += tail_out
-                    if tail_err:
-                        stderr_chunks.append(tail_err)
-                    break
+
+                # Wall-clock check with active-output / live-process soft auto-extension
+                if (now_m - started) > effective_wall:
+                    can_extend = (
+                        effective_wall < float(policy.hard_wall_timeout_sec)
+                        and policy.extend_step_sec > 0
+                        and (silence <= float(policy.active_window_sec) or bool(last_probe.get("active")))
+                    )
+                    if can_extend:
+                        effective_wall = min(
+                            float(policy.hard_wall_timeout_sec),
+                            effective_wall + float(policy.extend_step_sec),
+                        )
+                        extensions_used += 1
+                        _emit_phase(now_m, force_emit=True)
+                    else:
+                        timed_out, timeout_kind = True, "wall"
+                        tail_out, tail_err = _safe_kill_process(proc)
+                        if tail_out:
+                            stdout_buf += tail_out
+                        if tail_err:
+                            stderr_chunks.append(tail_err)
+                        break
+
+                # Two-phase idle timeout (first-byte vs post-output) with process-tree liveness grace
+                base_idle = float(policy.first_byte_timeout_sec if not has_stdout_text else policy.idle_timeout_sec)
+                if silence > base_idle:
+                    grace_cap = min(float(policy.hard_wall_timeout_sec), base_idle * 2.0)
+                    if bool(last_probe.get("active")) and silence <= grace_cap:
+                        pass
+                    else:
+                        timed_out, timeout_kind = True, "idle"
+                        tail_out, tail_err = _safe_kill_process(proc)
+                        if tail_out:
+                            stdout_buf += tail_out
+                        if tail_err:
+                            stderr_chunks.append(tail_err)
+                        break
 
                 events = sel.select(timeout=0.5)
                 for key, _ in events:
@@ -1478,13 +1912,16 @@ def run_agent(
                     if not chunk:
                         sel.unregister(key.fileobj)
                         continue
-                    last_activity = time.monotonic()
+                    last_io_at = time.monotonic()
                     decoded = decoders[stream_name].decode(chunk, final=False)
                     if stream_name == "out":
                         stdout_buf += decoded
                         while "\n" in stdout_buf:
                             ln, stdout_buf = stdout_buf.split("\n", 1)
                             acc.feed(ln)
+                        if acc.text():
+                            has_stdout_text = True
+                            last_output_at = last_io_at
                         _maybe_emit_progress(False)
                     else:
                         stderr_chunks.append(decoded)
@@ -1518,10 +1955,30 @@ def run_agent(
             return AgentExecutionResult(
                 agent_id=agent_id, ok=False, exit_code=rc, output_text=clean_out,
                 error_text="任务已取消", duration_ms=elapsed, command_preview=preview,
+                extensions_used=extensions_used, timeout_policy_summary=policy.summary,
+                last_phase="cancelled",
             )
 
         if timed_out:
-            label = f"空闲超时（超过 {eff_idle}s 无输出）" if timeout_kind == "idle" else f"总时长超时（超过 {eff_max}s）"
+            stripped_len = len(clean_out.strip())
+            if stripped_len >= PARTIAL_MIN_CHARS:
+                ext_note = f"，期间已自动续期 {extensions_used} 次" if extensions_used > 0 else ""
+                err_detail = f"已达时长上限（{int(elapsed / 1000)}s{ext_note}），已保留 {stripped_len} 字部分结果"
+                return AgentExecutionResult(
+                    agent_id=agent_id, ok=False, exit_code=-9,
+                    output_text=clean_out[:16000], error_text=err_detail,
+                    duration_ms=elapsed, command_preview=preview,
+                    timed_out=True, timeout_kind=timeout_kind,
+                    partial_preserved=True, extensions_used=extensions_used,
+                    timeout_policy_summary=policy.summary, last_phase="partial",
+                )
+            eff_limit = policy.first_byte_timeout_sec if not has_stdout_text else policy.idle_timeout_sec
+            if timeout_kind == "idle":
+                phase_hint = "等待首字超时" if not has_stdout_text else "输出中断空闲超时"
+                label = f"{phase_hint}（超过 {eff_limit}s 无输出；策略：{policy.summary}）"
+            else:
+                ext_note = f"，已自动续期 {extensions_used} 次" if extensions_used > 0 else ""
+                label = f"总时长硬顶超时（超过 {int(round(effective_wall))}s{ext_note}；策略：{policy.summary}）"
             err_detail = label
             if clean_err:
                 err_detail += f"；stderr: {clean_err[-400:]}"
@@ -1530,6 +1987,8 @@ def run_agent(
                 output_text=clean_out[:8000], error_text=err_detail,
                 duration_ms=elapsed, command_preview=preview,
                 timed_out=True, timeout_kind=timeout_kind,
+                partial_preserved=False, extensions_used=extensions_used,
+                timeout_policy_summary=policy.summary, last_phase=current_phase,
             )
 
         if rc == 0 and clean_out:
@@ -1539,6 +1998,8 @@ def run_agent(
                 agent_id=agent_id, ok=True, exit_code=0,
                 output_text=clean_out, error_text="",
                 duration_ms=elapsed, command_preview=preview,
+                extensions_used=extensions_used, timeout_policy_summary=policy.summary,
+                last_phase="done",
             )
 
         # Safe rate-limit detection: ONLY on rc != 0 and NOT timed_out.
@@ -1562,6 +2023,8 @@ def run_agent(
             output_text=clean_out if rc == 0 else "",
             error_text=err_msg[:2000], duration_ms=elapsed, command_preview=preview,
             rate_limited=rate_limited, cooldown_until=until_iso, cooldown_reason=rl_reason,
+            extensions_used=extensions_used, timeout_policy_summary=policy.summary,
+            last_phase="failed",
         )
     except Exception as exc:
         elapsed = int((time.monotonic() - started) * 1000)
@@ -1569,6 +2032,8 @@ def run_agent(
             agent_id=agent_id, ok=False, exit_code=-1,
             output_text=acc.text(), error_text=str(exc),
             duration_ms=elapsed, command_preview=preview,
+            extensions_used=extensions_used, timeout_policy_summary=policy.summary,
+            last_phase="failed",
         )
     finally:
         for tmp_path in (codex_tmp, zcode_tmp):

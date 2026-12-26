@@ -4,15 +4,20 @@ from __future__ import annotations
 
 import json
 import os
+import random
 import sqlite3
 import threading
 import time
 import uuid
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any, Dict, List, Optional, Set, Tuple
+from typing import Any, Callable, Dict, Iterable, List, Optional, Set, Tuple, TypeVar
 
 from . import AGENT_META, AGENT_ORDER, db_path, events, get_agent_meta, get_agent_order
+from .logging_util import get_logger
+
+_LOG = get_logger("db")
+_T = TypeVar("_T")
 
 _INIT_LOCK = threading.Lock()
 _INITIALIZED_PATHS: Set[str] = set()
@@ -101,6 +106,225 @@ def _ensure_column(conn: sqlite3.Connection, table: str, column: str, col_def: s
     return False
 
 
+def with_write_retry(fn: Callable[[], _T], *, retries: int = 4, base_delay: float = 0.05) -> _T:
+    """Retries transient SQLite BUSY/LOCKED errors across concurrent hub/MCP/worker processes."""
+    last_exc: Optional[sqlite3.OperationalError] = None
+    for attempt in range(max(1, int(retries) + 1)):
+        try:
+            return fn()
+        except sqlite3.OperationalError as exc:
+            msg = str(exc).lower()
+            if ("locked" in msg or "busy" in msg) and attempt < retries:
+                last_exc = exc
+                sleep_s = base_delay * (2 ** attempt) + random.uniform(0.0, base_delay)
+                time.sleep(min(sleep_s, 0.8))
+                continue
+            raise
+    if last_exc is not None:
+        raise last_exc
+    return fn()
+
+
+def _apply_schema_migrations(conn: sqlite3.Connection, now: str) -> None:
+    """Applies numbered idempotent schema migrations tracked in `schema_migrations`."""
+    conn.execute(
+        """
+        CREATE TABLE IF NOT EXISTS schema_migrations (
+            version INTEGER PRIMARY KEY,
+            name TEXT NOT NULL,
+            applied_at TEXT NOT NULL
+        )
+        """
+    )
+    applied = {
+        int(row["version"])
+        for row in conn.execute("SELECT version FROM schema_migrations").fetchall()
+    }
+
+    if 1 not in applied:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS companion_config (
+                id INTEGER PRIMARY KEY CHECK (id = 1),
+                routing_mode TEXT NOT NULL DEFAULT 'economy',
+                preferred_agent TEXT NOT NULL DEFAULT '',
+                preferred_model TEXT NOT NULL DEFAULT '',
+                daily_budget_usd REAL NOT NULL DEFAULT 0.50,
+                min_quota_pct REAL NOT NULL DEFAULT 30.0,
+                memory_enabled INTEGER NOT NULL DEFAULT 1,
+                memory_agents_json TEXT NOT NULL DEFAULT '["antigravity","claude","codex","workbuddy","zcode","minimax","qoder","hub"]',
+                memory_exclude_projects_json TEXT NOT NULL DEFAULT '[]',
+                proactive_enabled INTEGER NOT NULL DEFAULT 1,
+                proactive_interval_min INTEGER NOT NULL DEFAULT 180,
+                proactive_max_per_day INTEGER NOT NULL DEFAULT 2,
+                quiet_hours_start INTEGER NOT NULL DEFAULT 23,
+                quiet_hours_end INTEGER NOT NULL DEFAULT 8,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS companion_threads (
+                id TEXT PRIMARY KEY,
+                title TEXT NOT NULL DEFAULT '',
+                project_path TEXT NOT NULL DEFAULT '',
+                routing_mode TEXT NOT NULL DEFAULT 'economy',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS companion_messages (
+                id TEXT PRIMARY KEY,
+                thread_id TEXT NOT NULL REFERENCES companion_threads(id) ON DELETE CASCADE,
+                role TEXT NOT NULL,
+                content TEXT NOT NULL DEFAULT '',
+                mode TEXT NOT NULL DEFAULT 'chat',
+                agent_id TEXT NOT NULL DEFAULT '',
+                model_spec TEXT NOT NULL DEFAULT '',
+                run_id TEXT,
+                status TEXT NOT NULL DEFAULT 'done',
+                est_cost_usd REAL NOT NULL DEFAULT 0.0,
+                memory_refs_json TEXT NOT NULL DEFAULT '[]',
+                created_at TEXT NOT NULL,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_companion_threads_upd ON companion_threads(updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_companion_msgs_thread ON companion_messages(thread_id, created_at ASC);
+            CREATE INDEX IF NOT EXISTS idx_companion_msgs_run ON companion_messages(run_id);
+            """
+        )
+        conn.execute(
+            "INSERT OR IGNORE INTO companion_config (id, updated_at) VALUES (1, ?)",
+            (now,),
+        )
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (1, 'v09_companion_tables', ?)",
+            (now,),
+        )
+
+    if 2 not in applied:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS memory_cursors (
+                source_key TEXT PRIMARY KEY,
+                inode INTEGER NOT NULL DEFAULT 0,
+                offset INTEGER NOT NULL DEFAULT 0,
+                mtime REAL NOT NULL DEFAULT 0.0,
+                updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS memory_entries (
+                id TEXT PRIMARY KEY,
+                source_agent TEXT NOT NULL,
+                source_session_id TEXT NOT NULL,
+                project_name TEXT NOT NULL DEFAULT '',
+                project_path TEXT NOT NULL DEFAULT '',
+                title TEXT NOT NULL DEFAULT '',
+                summary_text TEXT NOT NULL DEFAULT '',
+                open_todos_json TEXT NOT NULL DEFAULT '[]',
+                errors_json TEXT NOT NULL DEFAULT '[]',
+                tags_json TEXT NOT NULL DEFAULT '[]',
+                session_updated_at TEXT,
+                indexed_at TEXT NOT NULL,
+                UNIQUE(source_agent, source_session_id)
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_mem_agent_upd ON memory_entries(source_agent, session_updated_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_mem_proj ON memory_entries(project_name);
+            """
+        )
+        try:
+            conn.execute(
+                """
+                CREATE VIRTUAL TABLE IF NOT EXISTS memory_entries_fts USING fts5(
+                    entry_id UNINDEXED,
+                    source_agent,
+                    project_name,
+                    title,
+                    summary_text,
+                    open_todos,
+                    errors
+                )
+                """
+            )
+        except sqlite3.OperationalError as exc:
+            _LOG.warning("SQLite FTS5 unavailable, using LIKE search fallback: %s", exc)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (2, 'v09_memory_tables', ?)",
+            (now,),
+        )
+
+    if 3 not in applied:
+        conn.executescript(
+            """
+            CREATE TABLE IF NOT EXISTS proactive_insights (
+                id TEXT PRIMARY KEY,
+                dedup_key TEXT UNIQUE NOT NULL,
+                category TEXT NOT NULL,
+                title TEXT NOT NULL,
+                body TEXT NOT NULL,
+                suggested_prompt TEXT NOT NULL DEFAULT '',
+                suggested_project TEXT NOT NULL DEFAULT '',
+                source_refs_json TEXT NOT NULL DEFAULT '[]',
+                status TEXT NOT NULL DEFAULT 'unread',
+                feedback TEXT NOT NULL DEFAULT '',
+                model_used TEXT NOT NULL DEFAULT 'local-rules',
+                created_at TEXT NOT NULL,
+                shown_at TEXT,
+                acted_at TEXT
+            );
+
+            CREATE INDEX IF NOT EXISTS idx_insights_status_created ON proactive_insights(status, created_at DESC);
+            CREATE INDEX IF NOT EXISTS idx_insights_cat ON proactive_insights(category, created_at DESC);
+            """
+        )
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (3, 'v09_proactive_tables', ?)",
+            (now,),
+        )
+
+    if 4 not in applied:
+        run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        for col, ddl in (
+            ("outcome", "ALTER TABLE runs ADD COLUMN outcome TEXT NOT NULL DEFAULT ''"),
+            ("coverage_json", "ALTER TABLE runs ADD COLUMN coverage_json TEXT NOT NULL DEFAULT '{}'"),
+            ("stop_reason", "ALTER TABLE runs ADD COLUMN stop_reason TEXT NOT NULL DEFAULT ''"),
+            ("selection_mode", "ALTER TABLE runs ADD COLUMN selection_mode TEXT NOT NULL DEFAULT 'auto'"),
+        ):
+            if col not in run_cols:
+                conn.execute(ddl)
+        cfg_cols = {row[1] for row in conn.execute("PRAGMA table_info(companion_config)").fetchall()}
+        for col, ddl in (
+            ("memory_cross_project", "ALTER TABLE companion_config ADD COLUMN memory_cross_project INTEGER NOT NULL DEFAULT 0"),
+            ("proactive_allow_external_polish", "ALTER TABLE companion_config ADD COLUMN proactive_allow_external_polish INTEGER NOT NULL DEFAULT 0"),
+        ):
+            if col not in cfg_cols:
+                conn.execute(ddl)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (4, 'v091_trust_outcomes_privacy', ?)",
+            (now,),
+        )
+
+    if 5 not in applied:
+        run_cols = {row[1] for row in conn.execute("PRAGMA table_info(runs)").fetchall()}
+        for col, ddl in (
+            ("verify_cmd", "ALTER TABLE runs ADD COLUMN verify_cmd TEXT NOT NULL DEFAULT ''"),
+            ("verification_json", "ALTER TABLE runs ADD COLUMN verification_json TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col not in run_cols:
+                conn.execute(ddl)
+        wt_cols = {row[1] for row in conn.execute("PRAGMA table_info(worktrees)").fetchall()}
+        for col, ddl in (
+            ("verification_status", "ALTER TABLE worktrees ADD COLUMN verification_status TEXT NOT NULL DEFAULT ''"),
+            ("verification_json", "ALTER TABLE worktrees ADD COLUMN verification_json TEXT NOT NULL DEFAULT '{}'"),
+        ):
+            if col not in wt_cols:
+                conn.execute(ddl)
+        conn.execute(
+            "INSERT INTO schema_migrations (version, name, applied_at) VALUES (5, 'v010_verification_harness', ?)",
+            (now,),
+        )
+
+
 def reconcile_stale_runs(db: Optional[Path] = None, stale_minutes: int = _DEFAULT_STALE_MINUTES) -> int:
     """Marks orphaned queued/running runs as failed without ever killing live long-running owners or paused runs."""
     conn = _get_conn(db)
@@ -185,7 +409,13 @@ def init_db(path: Optional[Path] = None) -> Path:
                 enabled INTEGER NOT NULL DEFAULT 1,
                 dormant INTEGER NOT NULL DEFAULT 0,
                 quota_preset TEXT NOT NULL DEFAULT '',
+                calibration_json TEXT NOT NULL DEFAULT '{}',
                 updated_at TEXT NOT NULL
+            );
+
+            CREATE TABLE IF NOT EXISTS meta (
+                key TEXT PRIMARY KEY,
+                value TEXT NOT NULL
             );
 
             CREATE TABLE IF NOT EXISTS runs (
@@ -265,8 +495,8 @@ def init_db(path: Optional[Path] = None) -> Path:
                 id INTEGER PRIMARY KEY CHECK (id = 1),
                 enabled INTEGER NOT NULL DEFAULT 1,
                 poll_interval_sec INTEGER NOT NULL DEFAULT 3,
-                yellow_tokens INTEGER NOT NULL DEFAULT 450000,
-                red_tokens INTEGER NOT NULL DEFAULT 650000,
+                yellow_tokens INTEGER NOT NULL DEFAULT 300000,
+                red_tokens INTEGER NOT NULL DEFAULT 400000,
                 yellow_avg_latency_sec INTEGER NOT NULL DEFAULT 45,
                 red_step_latency_sec INTEGER NOT NULL DEFAULT 90,
                 yellow_inflight_sec INTEGER NOT NULL DEFAULT 60,
@@ -338,9 +568,13 @@ def init_db(path: Optional[Path] = None) -> Path:
         _ensure_column(conn, "runs", "pause_reason", "TEXT NOT NULL DEFAULT ''")
         _ensure_column(conn, "runs", "steering_queue_json", "TEXT NOT NULL DEFAULT '[]'")
         _ensure_column(conn, "run_steps", "last_activity_at", "TEXT")
+        _ensure_column(conn, "run_steps", "phase_meta_json", "TEXT NOT NULL DEFAULT '{}'")
         dormant_added = _ensure_column(conn, "budgets", "dormant", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "budgets", "quota_preset", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "budgets", "calibration_json", "TEXT NOT NULL DEFAULT '{}'")
         _ensure_column(conn, "budgets", "system_prompt", "TEXT NOT NULL DEFAULT ''")
+        _ensure_column(conn, "budgets", "priority_dispatch", "INTEGER NOT NULL DEFAULT 0")
+        _ensure_column(conn, "budgets", "priority_order", "INTEGER NOT NULL DEFAULT 0")
         archive_col_added = _ensure_column(conn, "watchdog_config", "archive_after_days", "INTEGER NOT NULL DEFAULT 3")
         _ensure_column(conn, "watchdog_sessions", "archived", "INTEGER NOT NULL DEFAULT 0")
         _ensure_column(conn, "watchdog_sessions", "archived_at", "TEXT")
@@ -355,8 +589,8 @@ def init_db(path: Optional[Path] = None) -> Path:
             conn.execute(
                 """
                 UPDATE watchdog_config
-                SET yellow_tokens = 450000,
-                    red_tokens = 650000,
+                SET yellow_tokens = 300000,
+                    red_tokens = 400000,
                     notify_yellow = 0,
                     archive_after_days = 3,
                     updated_at = ?
@@ -367,6 +601,24 @@ def init_db(path: Optional[Path] = None) -> Path:
                 """,
                 (now,),
             )
+        mig_key = "watchdog_thresholds_300k_400k_v1"
+        if not conn.execute("SELECT 1 FROM meta WHERE key = ?", (mig_key,)).fetchone():
+            conn.execute(
+                """
+                UPDATE watchdog_config
+                SET yellow_tokens = 300000,
+                    red_tokens = 400000,
+                    updated_at = ?
+                WHERE id = 1
+                  AND (
+                    (yellow_tokens = 220000 AND red_tokens = 350000)
+                    OR (yellow_tokens = 450000 AND red_tokens = 650000)
+                    OR (yellow_tokens = 300000 AND red_tokens = 500000)
+                  )
+                """,
+                (now,),
+            )
+            conn.execute("INSERT OR REPLACE INTO meta (key, value) VALUES (?, ?)", (mig_key, now))
         if dormant_added:
             conn.execute(
                 "UPDATE budgets SET dormant = 1, updated_at = ? WHERE agent_id = 'qoder'",
@@ -386,6 +638,7 @@ def init_db(path: Optional[Path] = None) -> Path:
                 """,
                 (agent_id, meta["default_role"], default_dormant, now),
             )
+        _apply_schema_migrations(conn, now)
         conn.commit()
         _INITIALIZED_PATHS.add(key)
 
@@ -406,6 +659,14 @@ def _ensure_db(path: Optional[Path] = None) -> sqlite3.Connection:
 
 def _row_to_budget(row: sqlite3.Row) -> Dict[str, Any]:
     keys = row.keys()
+    cal: Dict[str, Any] = {}
+    if "calibration_json" in keys and row["calibration_json"]:
+        try:
+            parsed = json.loads(row["calibration_json"])
+            if isinstance(parsed, dict):
+                cal = parsed
+        except Exception:
+            cal = {}
     return {
         "agent_id": row["agent_id"],
         "daily_token_limit": int(row["daily_token_limit"] or 0),
@@ -419,6 +680,9 @@ def _row_to_budget(row: sqlite3.Row) -> Dict[str, Any]:
         "enabled": bool(row["enabled"]),
         "dormant": bool(row["dormant"]) if "dormant" in keys else False,
         "quota_preset": (row["quota_preset"] or "") if "quota_preset" in keys else "",
+        "calibration": cal,
+        "priority_dispatch": bool(row["priority_dispatch"]) if "priority_dispatch" in keys else False,
+        "priority_order": int(row["priority_order"] or 0) if "priority_order" in keys else 0,
         "updated_at": row["updated_at"],
     }
 
@@ -441,6 +705,8 @@ def update_budget(
     enabled: Optional[bool] = None,
     dormant: Optional[bool] = None,
     quota_preset: Optional[str] = None,
+    calibration: Optional[Dict[str, Any]] = None,
+    priority_dispatch: Optional[bool] = None,
     db: Optional[Path] = None,
 ) -> Dict[str, Any]:
     conn = _ensure_db(db)
@@ -449,12 +715,19 @@ def update_budget(
     if not existing:
         meta = get_agent_meta().get(agent_id, {})
         default_dormant = (1 if meta.get("default_dormant", False) else 0) if dormant is None else (1 if dormant else 0)
+        eff_enabled = 1 if (True if enabled is None else enabled) else 0
+        eff_prio = 0
+        eff_ord = 0
+        if priority_dispatch is True and eff_enabled == 1 and default_dormant == 0:
+            eff_prio = 1
+            eff_ord = int(conn.execute("SELECT COALESCE(MAX(priority_order), 0) + 1 FROM budgets WHERE priority_dispatch = 1").fetchone()[0] or 1)
         conn.execute(
             """
             INSERT INTO budgets (
                 agent_id, daily_token_limit, weekly_token_limit, monthly_credit_limit,
-                default_model, role_hint, system_prompt, enabled, dormant, quota_preset, updated_at
-            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                default_model, role_hint, system_prompt, enabled, dormant, quota_preset,
+                calibration_json, priority_dispatch, priority_order, updated_at
+            ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
             """,
             (
                 agent_id,
@@ -464,9 +737,12 @@ def update_budget(
                 (default_model or "").strip(),
                 (role_hint or meta.get("default_role", "")).strip(),
                 (system_prompt or "").strip()[:8000],
-                1 if (True if enabled is None else enabled) else 0,
+                eff_enabled,
                 default_dormant,
                 (quota_preset or "").strip(),
+                json.dumps(calibration, ensure_ascii=False) if isinstance(calibration, dict) else "{}",
+                eff_prio,
+                eff_ord,
                 now,
             ),
         )
@@ -500,6 +776,27 @@ def update_budget(
         if quota_preset is not None:
             updates.append("quota_preset = ?")
             params.append(quota_preset.strip())
+        if calibration is not None:
+            updates.append("calibration_json = ?")
+            params.append(json.dumps(calibration, ensure_ascii=False) if isinstance(calibration, dict) else "{}")
+        if priority_dispatch is True:
+            already_prio = bool(existing["priority_dispatch"]) if "priority_dispatch" in existing.keys() else False
+            cur_ord = int(existing["priority_order"] or 0) if "priority_order" in existing.keys() else 0
+            if not already_prio or cur_ord <= 0:
+                next_ord = int(
+                    conn.execute("SELECT COALESCE(MAX(priority_order), 0) + 1 FROM budgets WHERE priority_dispatch = 1").fetchone()[0] or 1
+                )
+            else:
+                next_ord = cur_ord
+            updates.append("priority_dispatch = ?")
+            params.append(1)
+            updates.append("priority_order = ?")
+            params.append(next_ord)
+        elif priority_dispatch is False or dormant is True or enabled is False:
+            updates.append("priority_dispatch = ?")
+            params.append(0)
+            updates.append("priority_order = ?")
+            params.append(0)
         params.append(agent_id)
         conn.execute(f"UPDATE budgets SET {', '.join(updates)} WHERE agent_id = ?", params)
     conn.commit()
@@ -507,6 +804,95 @@ def update_budget(
     result = _row_to_budget(row)
     events.publish("budget_update", result)
     return result
+
+
+def list_priority_agents(db: Optional[Path] = None) -> List[str]:
+    conn = _ensure_db(db)
+    rows = conn.execute(
+        """
+        SELECT agent_id FROM budgets
+        WHERE priority_dispatch = 1 AND enabled = 1 AND COALESCE(dormant, 0) = 0
+        ORDER BY priority_order ASC, agent_id ASC
+        """
+    ).fetchall()
+    return [str(r["agent_id"]) for r in rows]
+
+
+def _row_to_project(row: sqlite3.Row) -> Dict[str, Any]:
+    try:
+        pref = json.loads(row["preferred_agents"] or "[]")
+        if not isinstance(pref, list):
+            pref = []
+    except Exception:
+        pref = []
+    return {
+        "id": row["id"],
+        "name": row["name"],
+        "path": row["path"],
+        "description": row["description"] or "",
+        "preferred_agents": pref,
+        "status": row["status"] or "active",
+        "pinned": bool(row["pinned"]),
+        "created_at": row["created_at"],
+        "updated_at": row["updated_at"],
+    }
+
+
+def list_projects(db: Optional[Path] = None) -> List[Dict[str, Any]]:
+    conn = _ensure_db(db)
+    rows = conn.execute(
+        "SELECT * FROM projects ORDER BY pinned DESC, updated_at DESC, name ASC"
+    ).fetchall()
+    return [_row_to_project(r) for r in rows]
+
+
+def set_project_pinned(
+    path: str,
+    pinned: bool,
+    *,
+    name: Optional[str] = None,
+    db: Optional[Path] = None,
+) -> Dict[str, Any]:
+    norm = str(Path(path).expanduser().resolve()).rstrip("/") or "/"
+    conn = _ensure_db(db)
+    now = utc_now()
+    existing = conn.execute("SELECT * FROM projects WHERE path = ?", (norm,)).fetchone()
+    if existing:
+        next_name = (name or "").strip() or existing["name"] or os.path.basename(norm) or norm
+        conn.execute(
+            "UPDATE projects SET name = ?, pinned = ?, updated_at = ? WHERE path = ?",
+            (next_name, 1 if pinned else 0, now, norm),
+        )
+    else:
+        pid = f"proj_{uuid.uuid4().hex[:10]}"
+        proj_name = (name or "").strip() or os.path.basename(norm) or norm
+        conn.execute(
+            """
+            INSERT INTO projects (id, name, path, description, preferred_agents, status, pinned, created_at, updated_at)
+            VALUES (?, ?, ?, '', '[]', 'active', ?, ?, ?)
+            """,
+            (pid, proj_name, norm, 1 if pinned else 0, now, now),
+        )
+    conn.commit()
+    row = conn.execute("SELECT * FROM projects WHERE path = ?", (norm,)).fetchone()
+    return _row_to_project(row)
+
+
+def list_recent_run_project_paths(limit: int = 40, db: Optional[Path] = None) -> List[Tuple[str, str]]:
+    conn = _ensure_db(db)
+    safe_lim = max(1, min(int(limit), 200))
+    rows = conn.execute(
+        """
+        SELECT project_path, MAX(created_at) AS last_at
+        FROM runs
+        WHERE project_path IS NOT NULL AND trim(project_path) != ''
+        GROUP BY project_path
+        ORDER BY last_at DESC
+        LIMIT ?
+        """,
+        (safe_lim,),
+    ).fetchall()
+    return [(str(r["project_path"]), str(r["last_at"] or "")) for r in rows]
 
 
 def set_cooldown(agent_id: str, until_iso: str, reason: str, db: Optional[Path] = None) -> None:
@@ -556,6 +942,12 @@ def clear_cooldown(agent_id: str, db: Optional[Path] = None) -> None:
 
 def _row_to_step(row: sqlite3.Row) -> Dict[str, Any]:
     keys = row.keys()
+    try:
+        phase_meta = json.loads(row["phase_meta_json"] or "{}") if "phase_meta_json" in keys else {}
+        if not isinstance(phase_meta, dict):
+            phase_meta = {}
+    except Exception:
+        phase_meta = {}
     return {
         "id": row["id"],
         "run_id": row["run_id"],
@@ -572,6 +964,7 @@ def _row_to_step(row: sqlite3.Row) -> Dict[str, Any]:
         "error_text": row["error_text"] or "",
         "diff_summary": row["diff_summary"] or "",
         "duration_ms": int(row["duration_ms"] or 0),
+        "phase_meta": phase_meta,
         "started_at": row["started_at"],
         "last_activity_at": row["last_activity_at"] if "last_activity_at" in keys else None,
         "finished_at": row["finished_at"],
@@ -600,6 +993,18 @@ def _row_to_run(row: sqlite3.Row, include_steps: bool = False, conn: Optional[sq
             steering = []
     except Exception:
         steering = []
+    try:
+        coverage = json.loads(row["coverage_json"] or "{}") if "coverage_json" in keys else {}
+        if not isinstance(coverage, dict):
+            coverage = {}
+    except Exception:
+        coverage = {}
+    try:
+        verification = json.loads(row["verification_json"] or "{}") if "verification_json" in keys else {}
+        if not isinstance(verification, dict):
+            verification = {}
+    except Exception:
+        verification = {}
     out: Dict[str, Any] = {
         "id": row["id"],
         "kind": row["kind"],
@@ -610,6 +1015,12 @@ def _row_to_run(row: sqlite3.Row, include_steps: bool = False, conn: Optional[sq
         "mode": row["mode"],
         "rounds_planned": int(row["rounds_planned"] or 1),
         "status": row["status"],
+        "outcome": (row["outcome"] or "") if "outcome" in keys else "",
+        "coverage": coverage,
+        "stop_reason": (row["stop_reason"] or "") if "stop_reason" in keys else "",
+        "selection_mode": (row["selection_mode"] or "auto") if "selection_mode" in keys else "auto",
+        "verify_cmd": (row["verify_cmd"] or "") if "verify_cmd" in keys else "",
+        "verification": verification,
         "agents": agents,
         "roles": roles,
         "synthesizer": row["synthesizer"] or "auto",
@@ -652,6 +1063,8 @@ def create_run(
     loop_config: Optional[Dict[str, Any]] = None,
     control_state: str = "running",
     pause_reason: str = "",
+    selection_mode: str = "auto",
+    verify_cmd: str = "",
     db: Optional[Path] = None,
 ) -> Dict[str, Any]:
     rid = run_id or f"run_{uuid.uuid4().hex[:10]}"
@@ -659,6 +1072,7 @@ def create_run(
     pid = os.getpid() if owner_pid is None else owner_pid
     prof = execution_profile if execution_profile in ("standard", "long", "loop") else "standard"
     ctrl = control_state if control_state in ("running", "pausing", "paused", "stopped") else "running"
+    sel_mode = selection_mode if selection_mode in ("strict", "prefer", "auto") else "auto"
     conn = _ensure_db(db)
     conn.execute(
         """
@@ -666,8 +1080,9 @@ def create_run(
             id, kind, title, prompt, project_id, project_path, mode, rounds_planned,
             status, agents_json, roles_json, synthesizer, synthesis_text, owner_pid,
             execution_profile, loop_config_json, control_state, pause_reason, steering_queue_json,
+            outcome, coverage_json, stop_reason, selection_mode, verify_cmd, verification_json,
             created_at, updated_at, finished_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '[]', ?, ?, NULL)
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, '', ?, ?, ?, ?, ?, '[]', '', '{}', '', ?, ?, '{}', ?, ?, NULL)
         """,
         (
             rid,
@@ -687,6 +1102,8 @@ def create_run(
             json.dumps(loop_config or {}, ensure_ascii=False),
             ctrl,
             pause_reason or "",
+            sel_mode,
+            (verify_cmd or "").strip(),
             now,
             now,
         ),
@@ -696,7 +1113,24 @@ def create_run(
     return _row_to_run(row, include_steps=True, conn=conn)
 
 
-def update_run(run_id: str, db: Optional[Path] = None, **fields: Any) -> Optional[Dict[str, Any]]:
+def is_run_cancelled_db(run_id: str, db: Optional[Path] = None) -> bool:
+    """Returns True if cancellation was persisted in SQLite (even by another process)."""
+    try:
+        conn = _ensure_db(db)
+        row = conn.execute("SELECT status, control_state FROM runs WHERE id = ?", (run_id,)).fetchone()
+        if not row:
+            return False
+        return str(row["status"] or "") == "cancelled" or str(row["control_state"] or "") == "stopped"
+    except Exception:
+        return False
+
+
+def update_run(
+    run_id: str,
+    db: Optional[Path] = None,
+    guard_not_cancelled: bool = False,
+    **fields: Any,
+) -> Optional[Dict[str, Any]]:
     allowed = {
         "status",
         "synthesis_text",
@@ -712,6 +1146,12 @@ def update_run(run_id: str, db: Optional[Path] = None, **fields: Any) -> Optiona
         "control_state",
         "pause_reason",
         "steering_queue_json",
+        "outcome",
+        "coverage_json",
+        "stop_reason",
+        "selection_mode",
+        "verify_cmd",
+        "verification_json",
     }
     updates = ["updated_at = ?"]
     params: List[Any] = [utc_now()]
@@ -721,8 +1161,11 @@ def update_run(run_id: str, db: Optional[Path] = None, **fields: Any) -> Optiona
         updates.append(f"{key} = ?")
         params.append(val)
     params.append(run_id)
+    where = "id = ?"
+    if guard_not_cancelled and str(fields.get("status") or "") in ("succeeded", "failed", "partial"):
+        where = "id = ? AND status != 'cancelled' AND control_state != 'stopped'"
     conn = _ensure_db(db)
-    conn.execute(f"UPDATE runs SET {', '.join(updates)} WHERE id = ?", params)
+    conn.execute(f"UPDATE runs SET {', '.join(updates)} WHERE {where}", params)
     conn.commit()
     row = conn.execute("SELECT * FROM runs WHERE id = ?", (run_id,)).fetchone()
     return _row_to_run(row, include_steps=True, conn=conn) if row else None
@@ -913,6 +1356,7 @@ def update_step(step_id: str, db: Optional[Path] = None, **fields: Any) -> Optio
         "command_preview",
         "worktree_path",
         "model",
+        "phase_meta_json",
     }
     updates: List[str] = []
     params: List[Any] = []
@@ -936,6 +1380,13 @@ def update_step(step_id: str, db: Optional[Path] = None, **fields: Any) -> Optio
 # ---------------------------------------------------------------------------
 
 def _row_to_worktree(row: sqlite3.Row) -> Dict[str, Any]:
+    keys = row.keys()
+    try:
+        verification = json.loads(row["verification_json"] or "{}") if "verification_json" in keys else {}
+        if not isinstance(verification, dict):
+            verification = {}
+    except Exception:
+        verification = {}
     return {
         "id": row["id"],
         "run_id": row["run_id"],
@@ -947,6 +1398,8 @@ def _row_to_worktree(row: sqlite3.Row) -> Dict[str, Any]:
         "base_commit": row["base_commit"] or "",
         "status": row["status"],
         "diff_stat": row["diff_stat"] or "",
+        "verification_status": (row["verification_status"] or "") if "verification_status" in keys else "",
+        "verification": verification,
         "created_at": row["created_at"],
         "merged_at": row["merged_at"],
         "cleaned_at": row["cleaned_at"],
@@ -1018,7 +1471,7 @@ def list_worktrees(
 
 
 def update_worktree(wt_id: str, db: Optional[Path] = None, **fields: Any) -> Optional[Dict[str, Any]]:
-    allowed = {"status", "diff_stat", "merged_at", "cleaned_at"}
+    allowed = {"status", "diff_stat", "verification_status", "verification_json", "merged_at", "cleaned_at"}
     updates: List[str] = []
     params: List[Any] = []
     for key, val in fields.items():
@@ -1051,15 +1504,18 @@ def append_event(
     conn = _ensure_db(db)
     pid = os.getpid() if origin_pid is None else int(origin_pid)
     ts = float(time.time() if created_at is None else created_at)
-    cur = conn.execute(
-        "INSERT INTO events (origin_pid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
-        (pid, str(event_type or "message"), json.dumps(payload or {}, ensure_ascii=False), ts),
-    )
-    seq = int(cur.lastrowid or 0)
-    if seq > _EVENTS_KEEP_ROWS and (seq % 50 == 0):
-        conn.execute("DELETE FROM events WHERE seq < ?", (seq - _EVENTS_KEEP_ROWS,))
-    conn.commit()
-    return seq
+    def _write() -> int:
+        cur = conn.execute(
+            "INSERT INTO events (origin_pid, event_type, payload_json, created_at) VALUES (?, ?, ?, ?)",
+            (pid, str(event_type or "message"), json.dumps(payload or {}, ensure_ascii=False), ts),
+        )
+        seq_val = int(cur.lastrowid or 0)
+        if seq_val > _EVENTS_KEEP_ROWS and (seq_val % 50 == 0):
+            conn.execute("DELETE FROM events WHERE seq < ?", (seq_val - _EVENTS_KEEP_ROWS,))
+        conn.commit()
+        return seq_val
+
+    return with_write_retry(_write)
 
 
 def latest_event_seq(db: Optional[Path] = None) -> int:
@@ -1126,8 +1582,8 @@ def _row_to_watchdog_config(row: sqlite3.Row) -> Dict[str, Any]:
     return {
         "enabled": bool(row["enabled"]),
         "poll_interval_sec": int(row["poll_interval_sec"] or 3),
-        "yellow_tokens": int(row["yellow_tokens"] or 450000),
-        "red_tokens": int(row["red_tokens"] or 650000),
+        "yellow_tokens": int(row["yellow_tokens"] or 300000),
+        "red_tokens": int(row["red_tokens"] or 400000),
         "yellow_avg_latency_sec": int(row["yellow_avg_latency_sec"] or 45),
         "red_step_latency_sec": int(row["red_step_latency_sec"] or 90),
         "yellow_inflight_sec": int(row["yellow_inflight_sec"] or 60),
@@ -1148,8 +1604,8 @@ def _default_watchdog_config() -> Dict[str, Any]:
     return {
         "enabled": True,
         "poll_interval_sec": 3,
-        "yellow_tokens": 450000,
-        "red_tokens": 650000,
+        "yellow_tokens": 300000,
+        "red_tokens": 400000,
         "yellow_avg_latency_sec": 45,
         "red_step_latency_sec": 90,
         "yellow_inflight_sec": 60,
@@ -1392,6 +1848,38 @@ def archive_stale_watchdog_sessions(cutoff_iso: str, db: Optional[Path] = None) 
     )
     conn.commit()
     return int(cur.rowcount or 0)
+
+
+def archive_watchdog_sessions_by_ids(
+    conversation_ids: Iterable[str],
+    db: Optional[Path] = None,
+) -> int:
+    """Marks the specified watchdog sessions as archived immediately (e.g. synced from Antigravity)."""
+    ids = list(dict.fromkeys(str(c).strip() for c in conversation_ids if str(c).strip()))
+    if not ids:
+        return 0
+    conn = _ensure_db(db)
+    now = utc_now()
+    total = 0
+    chunk_size = 500
+    for i in range(0, len(ids), chunk_size):
+        chunk = ids[i:i + chunk_size]
+        placeholders = ", ".join(["?"] * len(chunk))
+        cur = conn.execute(
+            f"""
+            UPDATE watchdog_sessions
+            SET archived = 1,
+                archived_at = ?,
+                is_busy = 0,
+                updated_at = ?
+            WHERE COALESCE(archived, 0) = 0
+              AND conversation_id IN ({placeholders})
+            """,
+            [now, now] + chunk,
+        )
+        total += int(cur.rowcount or 0)
+    conn.commit()
+    return total
 
 
 def upsert_watchdog_session(

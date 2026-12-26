@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import shutil
 import subprocess
@@ -16,6 +17,7 @@ from .db import (
     update_worktree,
     utc_now,
 )
+from .verifier import verify_target
 
 
 def _git(repo_path: str, args: List[str], timeout: int = 15) -> Tuple[int, str, str]:
@@ -173,14 +175,60 @@ def get_worktree_diff(wt_id: str, max_chars: int = 40000) -> Dict[str, Any]:
     }
 
 
+def verify_worktree(
+    wt_id: str,
+    *,
+    verify_cmd: Optional[str] = None,
+    verify_agent: Optional[str] = None,
+    goal_prompt: str = "",
+    timeout_sec: int = 180,
+) -> Dict[str, Any]:
+    """Runs independent acceptance gates inside a worktree and persists verdict to SQLite."""
+    rec = get_worktree(wt_id)
+    if not rec:
+        return {"ok": False, "error": f"未找到 worktree: {wt_id}"}
+    wt_path = rec["worktree_path"]
+    if not os.path.isdir(wt_path):
+        return {"ok": False, "error": f"工作树目录不存在: {wt_path}"}
+
+    run = get_run(rec["run_id"])
+    eff_cmd = (verify_cmd if verify_cmd is not None else (run.get("verify_cmd") if run else "")) or ""
+    eff_agent = (verify_agent or "").strip().lower() or None
+    if not eff_cmd.strip() and not eff_agent:
+        return {"ok": False, "error": "请提供验收命令 verify_cmd 或独立复核 Agent verify_agent"}
+
+    res = verify_target(
+        target_dir=wt_path,
+        verify_cmd=eff_cmd or None,
+        verify_agent=eff_agent,
+        writer_agent=rec["agent_id"],
+        goal_prompt=goal_prompt or (run.get("prompt") if run else "") or "",
+        base_commit=rec.get("base_commit") or "",
+        timeout_sec=timeout_sec,
+    )
+    updated = update_worktree(
+        wt_id,
+        verification_status=res["status"],
+        verification_json=json.dumps(res, ensure_ascii=False),
+    )
+    return {
+        "ok": res["status"] == "passed",
+        "verification": res,
+        "worktree": updated,
+    }
+
+
 def merge_worktree(
     wt_id: str,
     *,
     strategy: str = "merge",
     commit_message: Optional[str] = None,
     cleanup: bool = True,
+    verify_cmd: Optional[str] = None,
+    verify_agent: Optional[str] = None,
+    require_verified: bool = False,
 ) -> Dict[str, Any]:
-    """Commits dirty worktree edits, merges into main repo, aborts cleanly on conflict."""
+    """Commits dirty worktree edits, runs optional acceptance gate, merges into main repo, aborts cleanly on conflict."""
     rec = get_worktree(wt_id)
     if not rec:
         return {"ok": False, "conflict": False, "error": f"未找到 worktree: {wt_id}"}
@@ -194,6 +242,26 @@ def merge_worktree(
     branch = rec["branch_name"]
     if not os.path.isdir(wt_path):
         return {"ok": False, "conflict": False, "error": f"工作树目录不存在: {wt_path}"}
+
+    if (verify_cmd and verify_cmd.strip()) or (verify_agent and verify_agent.strip()):
+        vres = verify_worktree(wt_id, verify_cmd=verify_cmd, verify_agent=verify_agent)
+        if not vres.get("ok"):
+            return {
+                "ok": False,
+                "conflict": False,
+                "verification_failed": True,
+                "error": "独立验收未通过，已阻止合并到主分支",
+                "verification": vres.get("verification"),
+                "worktree": vres.get("worktree"),
+            }
+    elif require_verified and rec.get("verification_status") != "passed":
+        return {
+            "ok": False,
+            "conflict": False,
+            "verification_failed": True,
+            "error": "合并门禁：该 worktree 尚未通过独立验收，请先运行验收",
+            "worktree": rec,
+        }
 
     # Ensure main repository working tree is clean before merging
     _, main_status, _ = _git(proj, ["status", "--porcelain", "--untracked-files=no"], timeout=6)

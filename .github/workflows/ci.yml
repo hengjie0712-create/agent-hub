@@ -9,7 +9,7 @@ on:
 
 jobs:
   python-tests:
-    name: Python tests (Ubuntu)
+    name: Python tests & headless packaging (Ubuntu)
     runs-on: ubuntu-latest
     env:
       AGENTHUB_DISABLE_WATCHDOG: "1"
@@ -25,15 +25,58 @@ jobs:
       - name: Generate provider registry
         run: python3 scripts/generate-provider-registry.py
 
-      - name: Validate declarative provider manifests
+      - name: Validate declarative provider manifests (v1 & v2)
         run: python3 -m hub provider validate
 
-      - name: Run Python unit, security, and integration tests
-        run: python3 scripts/test-hub.py
+      - name: Check JS syntax (node --check)
+        run: |
+          if command -v node >/dev/null 2>&1; then
+            for f in hub/web/assets/*.js; do
+              node --check "$f"
+            done
+          fi
+
+      - name: Run Python unit, security, ACP, verifier, and integration tests
+        run: |
+          python3 scripts/test-hub.py
+          python3 -m hub demo
+          python3 scripts/test-hub.py --dump-contract /tmp/agenthub-contract.json
+
+      - name: Verify zero-dependency headless pip install (pyproject.toml)
+        run: |
+          python3 -m pip install --no-deps --no-build-isolation . || python3 -m pip install --no-deps .
+          agenthub --help >/dev/null
+          agenthub demo
+          agenthub provider validate
+
+  e2e-playwright:
+    name: Web Cockpit E2E (Playwright Chromium)
+    runs-on: ubuntu-latest
+    env:
+      AGENTHUB_DISABLE_WATCHDOG: "1"
+      AGENTHUB_DISABLE_OSASCRIPT: "1"
+      AGENTHUB_DISABLE_OPEN_APP: "1"
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up Python
+        uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+
+      - name: Install Playwright & Chromium
+        run: |
+          python3 -m pip install --upgrade pip
+          python3 -m pip install playwright
+          python3 -m playwright install --with-deps chromium
+
+      - name: Run Studio Web Cockpit E2E
+        run: python3 tests/e2e/test_studio_e2e.py
 
   swift-macos:
     name: Swift build & golden tests (macOS)
-    runs-on: macos-latest
+    runs-on: macos-15
     timeout-minutes: 25
     steps:
       - name: Checkout
@@ -47,5 +90,8 @@ jobs:
       - name: Generate provider registry
         run: python3 scripts/generate-provider-registry.py
 
-      - name: Build Swift app and run golden fixture tests
-        run: ./build.sh --run --golden-test tests/fixtures/golden
+      - name: Build Swift app and run golden + contract tests
+        run: |
+          python3 scripts/test-hub.py --dump-contract /tmp/agenthub-contract.json
+          ./build.sh --run --golden-test tests/fixtures/golden
+          ./build.sh --run --contract-test /tmp/agenthub-contract.json

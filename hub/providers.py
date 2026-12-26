@@ -1,4 +1,4 @@
-"""Declarative provider registry (schema_version: 1), validator, command builder, and usage scanner."""
+"""Declarative provider registry (schema_version: 1 & 2), validator, command builder, and usage scanner."""
 
 from __future__ import annotations
 
@@ -6,15 +6,24 @@ import glob
 import json
 import os
 import re
+import site
+import sys
+import sysconfig
 import threading
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
-SCHEMA_VERSION = 1
+SCHEMA_VERSION = 2
+SUPPORTED_SCHEMA_VERSIONS = (1, 2)
 _ID_RE = re.compile(r"^[a-z0-9][a-z0-9_-]{0,31}$")
 _VALID_QUOTA_TYPES = {"none", "plan", "official"}
-_VALID_ADAPTERS = {"builtin", "declarative"}
+_VALID_ADAPTERS = {"builtin", "declarative", "acp"}
+_VALID_TRANSPORTS = {"cli", "acp-stdio"}
+_VALID_MODES = {"readonly", "write", "worktree"}
+_ALLOWED_TEMPLATE_VARS = {"prompt", "cwd", "model", "effort"}
+_TEMPLATE_VAR_RE = re.compile(r"\{([a-zA-Z0-9_]+)\}")
+_VALID_PROMPT_MODES = {"arg", "template", "stdin", "after_double_dash", "none"}
 
 _LOCK = threading.Lock()
 _CACHE_KEY: Tuple[str, ...] = ()
@@ -27,27 +36,101 @@ def _data_dir() -> Path:
     return Path(override).expanduser() if override else (Path.home() / ".agenthub")
 
 
+def _dir_has_manifests(directory: Path) -> bool:
+    if not directory.is_dir():
+        return False
+    for f in directory.glob("*.json"):
+        if f.name != "registry.json":
+            return True
+    return False
+
+
 def provider_dirs() -> List[Path]:
     """Returns built-in and user drop-in provider directories in override order."""
     repo_root = Path(__file__).resolve().parent.parent
-    builtin = repo_root / "providers"
+    data_dir = Path(sysconfig.get_paths().get("data") or sys.prefix) / "share" / "agenthub" / "providers"
+    user_base_dir = Path(getattr(site, "USER_BASE", "") or sys.prefix) / "share" / "agenthub" / "providers"
+    candidates = [
+        repo_root / "providers",
+        Path(__file__).resolve().parent / "providers_data",
+        data_dir,
+        user_base_dir,
+        Path(sys.prefix) / "share" / "agenthub" / "providers",
+    ]
+    builtin: Optional[Path] = None
+    seen = set()
+    for c in candidates:
+        key = str(c)
+        if key in seen:
+            continue
+        seen.add(key)
+        if _dir_has_manifests(c):
+            builtin = c
+            break
+    if builtin is None:
+        builtin = repo_root / "providers"
     user_dir = _data_dir() / "providers"
     return [builtin, user_dir]
 
 
+def get_provider_capabilities(manifest: Dict[str, Any]) -> Dict[str, Any]:
+    """Normalizes v1 and v2 provider manifests into a conservative capability summary."""
+    inv = manifest.get("invoke") if isinstance(manifest.get("invoke"), dict) else {}
+    probe = manifest.get("probe") if isinstance(manifest.get("probe"), dict) else {}
+    adapter = str(inv.get("adapter") or "declarative")
+    acp_cfg = manifest.get("acp") if isinstance(manifest.get("acp"), dict) else {}
+    raw_caps = manifest.get("capabilities") if isinstance(manifest.get("capabilities"), dict) else {}
+    probe_caps_raw = probe.get("capabilities")
+    probe_caps = set(probe_caps_raw) if isinstance(probe_caps_raw, list) else set()
+
+    acp_enabled = bool(
+        (adapter == "acp" or (adapter == "declarative" and acp_cfg))
+        and acp_cfg.get("protocol") == "acp-v1"
+        and isinstance(acp_cfg.get("command_args"), list)
+        and len(acp_cfg.get("command_args") or []) > 0
+    )
+    default_transport = "acp-stdio" if acp_enabled else "cli"
+    transport = str(raw_caps.get("transport") or default_transport)
+    if transport not in _VALID_TRANSPORTS:
+        transport = default_transport
+
+    raw_modes = raw_caps.get("modes")
+    if isinstance(raw_modes, list) and raw_modes:
+        modes = [str(m) for m in raw_modes if str(m) in _VALID_MODES]
+    elif adapter in ("builtin", "acp") or bool(inv.get("write_args")):
+        modes = ["readonly", "write", "worktree"]
+    else:
+        modes = ["readonly"]
+
+    stream_fmt = str(inv.get("stream_format") or "")
+    return {
+        "schema_version": int(manifest["schema_version"]) if type(manifest.get("schema_version")) is int else 1,
+        "adapter": adapter,
+        "transport": transport,
+        "modes": modes or ["readonly"],
+        "supports_streaming": bool(raw_caps.get("supports_streaming", acp_enabled or ("stream" in probe_caps) or stream_fmt in ("stream-json", "codex-json"))),
+        "supports_cancel": bool(raw_caps.get("supports_cancel", True)),
+        "supports_session_resume": bool(raw_caps.get("supports_session_resume", acp_enabled)),
+        "supports_tool_control": bool(raw_caps.get("supports_tool_control", acp_enabled or bool(inv.get("readonly_tools_args")))),
+        "acp_enabled": acp_enabled,
+    }
+
+
 def validate_manifest(data: Any, path: Optional[Path] = None) -> List[str]:
-    """Validates a schema_version=1 provider manifest. Empty list means valid."""
+    """Validates a schema_version=1 or 2 provider manifest. Empty list means valid."""
     errors: List[str] = []
     prefix = f"{path.name}: " if path else ""
     if not isinstance(data, dict):
         return [f"{prefix}manifest must be a JSON object"]
 
-    if data.get("schema_version") != SCHEMA_VERSION:
-        errors.append(f"{prefix}schema_version must be {SCHEMA_VERSION}")
+    sv = data.get("schema_version")
+    if type(sv) is not int or sv not in SUPPORTED_SCHEMA_VERSIONS:
+        errors.append(f"{prefix}schema_version must be an integer in {list(SUPPORTED_SCHEMA_VERSIONS)}")
 
-    pid = str(data.get("id") or "").strip()
+    raw_id = data.get("id")
+    pid = raw_id.strip() if isinstance(raw_id, str) else ""
     if not pid or not _ID_RE.match(pid):
-        errors.append(f"{prefix}invalid id {pid!r} (expected ^[a-z0-9][a-z0-9_-]{{0,31}}$)")
+        errors.append(f"{prefix}invalid id {raw_id!r} (expected string matching ^[a-z0-9][a-z0-9_-]{{0,31}}$)")
 
     for key in ("name", "short"):
         if not isinstance(data.get(key), str) or not str(data.get(key)).strip():
@@ -95,6 +178,29 @@ def validate_manifest(data: Any, path: Optional[Path] = None) -> List[str]:
                 lim = p.get("limit")
                 if not isinstance(lim, (int, float)) or lim <= 0:
                     errors.append(f"{prefix}quota.presets[{idx}].limit must be > 0")
+                if "five_hour_limit" in p and p["five_hour_limit"] is not None:
+                    fhl = p["five_hour_limit"]
+                    if not isinstance(fhl, (int, float)) or fhl <= 0:
+                        errors.append(f"{prefix}quota.presets[{idx}].five_hour_limit must be > 0")
+                if "five_hour_calls" in p and p["five_hour_calls"] is not None:
+                    fhc = p["five_hour_calls"]
+                    if not isinstance(fhc, (int, float)) or fhc <= 0:
+                        errors.append(f"{prefix}quota.presets[{idx}].five_hour_calls must be > 0")
+                if "windows" in p and p["windows"] is not None:
+                    wins = p["windows"]
+                    if not isinstance(wins, list):
+                        errors.append(f"{prefix}quota.presets[{idx}].windows must be a list")
+                    else:
+                        valid_win_periods = ("fiveHour", "day", "week", "month", "calendarMonth")
+                        for widx, win in enumerate(wins):
+                            if not isinstance(win, dict):
+                                errors.append(f"{prefix}quota.presets[{idx}].windows[{widx}] must be an object")
+                                continue
+                            if win.get("period") not in valid_win_periods:
+                                errors.append(f"{prefix}quota.presets[{idx}].windows[{widx}].period must be one of {valid_win_periods}")
+                            wlim = win.get("limit")
+                            if not isinstance(wlim, (int, float)) or wlim <= 0:
+                                errors.append(f"{prefix}quota.presets[{idx}].windows[{widx}].limit must be > 0")
 
     usage = data.get("usage")
     if usage is not None and not isinstance(usage, dict):
@@ -118,6 +224,53 @@ def validate_manifest(data: Any, path: Optional[Path] = None) -> List[str]:
         base_args = invoke.get("base_args", [])
         if not isinstance(base_args, list) or not all(isinstance(x, str) for x in base_args):
             errors.append(f"{prefix}invoke.base_args must be a list of strings")
+        else:
+            for tok in base_args:
+                for m in _TEMPLATE_VAR_RE.finditer(tok):
+                    vname = m.group(1)
+                    if vname not in _ALLOWED_TEMPLATE_VARS:
+                        errors.append(f"{prefix}invoke.base_args contains unknown placeholder '{{{vname}}}'")
+        pmode = str(invoke.get("prompt_mode") or "arg")
+        if pmode not in _VALID_PROMPT_MODES and not pmode.startswith("flag:"):
+            errors.append(f"{prefix}invoke.prompt_mode {pmode!r} is invalid")
+
+    caps = data.get("capabilities")
+    if caps is not None:
+        if not isinstance(caps, dict):
+            errors.append(f"{prefix}capabilities must be an object")
+        else:
+            modes = caps.get("modes")
+            if modes is not None:
+                if not isinstance(modes, list) or not all(isinstance(m, str) and m in _VALID_MODES for m in modes):
+                    errors.append(f"{prefix}capabilities.modes must be a list subset of {sorted(_VALID_MODES)}")
+            transport = caps.get("transport")
+            if transport is not None and transport not in _VALID_TRANSPORTS:
+                errors.append(f"{prefix}capabilities.transport {transport!r} not in {sorted(_VALID_TRANSPORTS)}")
+            for bkey in ("supports_streaming", "supports_cancel", "supports_session_resume", "supports_tool_control"):
+                if bkey in caps and not isinstance(caps[bkey], bool):
+                    errors.append(f"{prefix}capabilities.{bkey} must be a boolean")
+
+    acp = data.get("acp")
+    adapter_name = str((invoke or {}).get("adapter") or "") if isinstance(invoke, dict) else ""
+    if adapter_name == "acp" and not isinstance(acp, dict):
+        errors.append(f"{prefix}invoke.adapter='acp' requires an 'acp' configuration object")
+    if acp is not None:
+        if not isinstance(acp, dict):
+            errors.append(f"{prefix}acp must be an object")
+        else:
+            if acp.get("protocol") != "acp-v1":
+                errors.append(f"{prefix}acp.protocol must be 'acp-v1'")
+            cargs = acp.get("command_args")
+            if not isinstance(cargs, list) or not cargs or not all(isinstance(x, str) and x for x in cargs):
+                errors.append(f"{prefix}acp.command_args must be a non-empty list of strings")
+            if acp.get("transport") not in (None, "stdio-jsonrpc"):
+                errors.append(f"{prefix}acp.transport must be 'stdio-jsonrpc'")
+            if "fallback_to_cli" in acp and not isinstance(acp["fallback_to_cli"], bool):
+                errors.append(f"{prefix}acp.fallback_to_cli must be a boolean")
+            if "init_timeout_sec" in acp:
+                itv = acp["init_timeout_sec"]
+                if not isinstance(itv, (int, float)) or isinstance(itv, bool) or itv <= 0:
+                    errors.append(f"{prefix}acp.init_timeout_sec must be > 0")
 
     return errors
 
@@ -162,9 +315,17 @@ def load_registry(force: bool = False) -> Dict[str, Dict[str, Any]]:
             if validate_manifest(raw, mf):
                 continue
             pid = str(raw["id"]).strip()
+            is_user = directory == (_data_dir() / "providers")
+            if is_user and pid in loaded and not loaded[pid].get("_is_user"):
+                allow_override = (
+                    os.environ.get("AGENTHUB_ALLOW_BUILTIN_OVERRIDE") == "1"
+                    or bool(raw.get("override_builtin"))
+                )
+                if not allow_override:
+                    continue
             entry = dict(raw)
             entry["_source_path"] = str(mf)
-            entry["_is_user"] = directory == (_data_dir() / "providers")
+            entry["_is_user"] = is_user
             loaded[pid] = entry
 
     order = sorted(
@@ -259,8 +420,84 @@ def public_manifest_summary(manifest: Dict[str, Any]) -> Dict[str, Any]:
         },
         "models": dict(manifest.get("models") or {}),
         "invoke": dict(manifest.get("invoke") or {}),
+        "capabilities": get_provider_capabilities(manifest),
+        "acp": dict(manifest.get("acp") or {}) if isinstance(manifest.get("acp"), dict) else {},
         "is_user": bool(manifest.get("_is_user", False)),
     }
+
+
+def build_declarative_invocation(
+    manifest: Dict[str, Any],
+    base_cmd: List[str],
+    prompt: str,
+    *,
+    cwd: str,
+    mode: str = "readonly",
+    allow_read_tools: bool = False,
+    model_id: str = "",
+    effort: str = "",
+) -> Tuple[List[str], Dict[str, str], Optional[str]]:
+    """Builds (argv, filtered_env, stdin_text) for declarative providers without shell=True."""
+    inv = manifest.get("invoke") or {}
+    cmd = list(base_cmd)
+    eff_model = str(model_id or (manifest.get("models") or {}).get("default_model") or "").strip()
+    eff_effort = str(effort or "").strip()
+
+    cwd_flag = inv.get("cwd_flag")
+    if cwd_flag and cwd:
+        cmd += [str(cwd_flag), str(cwd)]
+
+    model_flag = inv.get("model_flag")
+    if model_flag and eff_model:
+        cmd += [str(model_flag), eff_model]
+
+    effort_flag = inv.get("effort_flag")
+    if effort_flag and eff_effort and eff_effort != "default":
+        cmd += [str(effort_flag), eff_effort]
+
+    if mode == "readonly":
+        cmd += [str(x) for x in (inv.get("readonly_args") or [])]
+        if allow_read_tools:
+            cmd += [str(x) for x in (inv.get("readonly_tools_args") or [])]
+    else:
+        cmd += [str(x) for x in (inv.get("write_args") or [])]
+
+    base_args = [str(x) for x in (inv.get("base_args") or [])]
+    replacements = {
+        "prompt": prompt,
+        "cwd": str(cwd),
+        "model": eff_model,
+        "effort": eff_effort,
+    }
+    substituted_prompt = False
+    for tok in base_args:
+        unknown = [m.group(1) for m in _TEMPLATE_VAR_RE.finditer(tok) if m.group(1) not in _ALLOWED_TEMPLATE_VARS]
+        if unknown:
+            raise ValueError(f"Provider {manifest.get('id')} has unknown template placeholder(s): {unknown}")
+        if "{prompt}" in tok:
+            substituted_prompt = True
+        rendered = _TEMPLATE_VAR_RE.sub(lambda m: replacements[m.group(1)], tok)
+        cmd.append(rendered)
+
+    pmode = str(inv.get("prompt_mode") or "arg")
+    stdin_text: Optional[str] = None
+    if pmode == "stdin":
+        stdin_text = prompt
+    elif not substituted_prompt:
+        if pmode.startswith("flag:"):
+            cmd += [pmode.split(":", 1)[1], prompt]
+        elif pmode == "after_double_dash":
+            cmd += ["--", prompt]
+        elif pmode not in ("none", "template"):
+            cmd.append(prompt)
+
+    extra_env: Dict[str, str] = {}
+    for env_key in inv.get("env_allowlist") or []:
+        k = str(env_key).strip()
+        if k and k in os.environ:
+            extra_env[k] = os.environ[k]
+
+    return cmd, extra_env, stdin_text
 
 
 def build_declarative_command(
@@ -274,54 +511,17 @@ def build_declarative_command(
     model_id: str = "",
     effort: str = "",
 ) -> Tuple[List[str], Dict[str, str]]:
-    """Builds argv + filtered env for any declarative provider without shell=True."""
-    inv = manifest.get("invoke") or {}
-    cmd = list(base_cmd)
-
-    cwd_flag = inv.get("cwd_flag")
-    if cwd_flag and cwd:
-        cmd += [str(cwd_flag), str(cwd)]
-
-    model_flag = inv.get("model_flag")
-    if model_flag and model_id:
-        cmd += [str(model_flag), str(model_id)]
-
-    effort_flag = inv.get("effort_flag")
-    if effort_flag and effort and effort != "default":
-        cmd += [str(effort_flag), str(effort)]
-
-    if mode == "readonly":
-        cmd += [str(x) for x in (inv.get("readonly_args") or [])]
-        if allow_read_tools:
-            cmd += [str(x) for x in (inv.get("readonly_tools_args") or [])]
-    else:
-        cmd += [str(x) for x in (inv.get("write_args") or [])]
-
-    base_args = [str(x) for x in (inv.get("base_args") or [])]
-    substituted = False
-    for tok in base_args:
-        if "{prompt}" in tok or "{cwd}" in tok:
-            if "{prompt}" in tok:
-                substituted = True
-            cmd.append(tok.replace("{prompt}", prompt).replace("{cwd}", cwd))
-        else:
-            cmd.append(tok)
-
-    pmode = str(inv.get("prompt_mode") or "arg")
-    if not substituted:
-        if pmode.startswith("flag:"):
-            cmd += [pmode.split(":", 1)[1], prompt]
-        elif pmode == "after_double_dash":
-            cmd += ["--", prompt]
-        elif pmode != "none":
-            cmd.append(prompt)
-
-    extra_env: Dict[str, str] = {}
-    for env_key in inv.get("env_allowlist") or []:
-        k = str(env_key).strip()
-        if k and k in os.environ:
-            extra_env[k] = os.environ[k]
-
+    """Backward-compatible wrapper returning (argv, filtered_env)."""
+    cmd, extra_env, _ = build_declarative_invocation(
+        manifest,
+        base_cmd,
+        prompt,
+        cwd=cwd,
+        mode=mode,
+        allow_read_tools=allow_read_tools,
+        model_id=model_id,
+        effort=effort,
+    )
     return cmd, extra_env
 
 
@@ -397,8 +597,8 @@ def collect_declarative_usage(
     usage_cfg = manifest.get("usage") or {}
     if usage_cfg.get("source") != "declarative":
         return {
-            "today": _empty_bucket(), "week": _empty_bucket(),
-            "month": _empty_bucket(), "all": _empty_bucket(),
+            "fiveHour": _empty_bucket(), "today": _empty_bucket(), "week": _empty_bucket(),
+            "month": _empty_bucket(), "calendarMonth": _empty_bucket(), "all": _empty_bucket(),
             "lastUsed": None, "windows": [], "notes": [],
         }
 
@@ -419,11 +619,15 @@ def collect_declarative_usage(
 
     ref_now = (now or datetime.now().astimezone())
     local_now = ref_now.astimezone()
+    start_five_hours = ref_now.timestamp() - 5 * 3600
     start_today = local_now.replace(hour=0, minute=0, second=0, microsecond=0).timestamp()
     start_week = ref_now.timestamp() - 7 * 86400
     start_month = ref_now.timestamp() - 30 * 86400
+    start_cal_month = local_now.replace(day=1, hour=0, minute=0, second=0, microsecond=0).timestamp()
 
-    today, week, month, all_b = _empty_bucket(), _empty_bucket(), _empty_bucket(), _empty_bucket()
+    five_h, today, week, month, cal_month, all_b = (
+        _empty_bucket(), _empty_bucket(), _empty_bucket(), _empty_bucket(), _empty_bucket(), _empty_bucket()
+    )
     last_ts: Optional[float] = None
     files_read = 0
 
@@ -502,8 +706,10 @@ def collect_declarative_usage(
                 for bkt, ok in (
                     (all_b, True),
                     (month, ev_ts >= start_month),
+                    (cal_month, ev_ts >= start_cal_month),
                     (week, ev_ts >= start_week),
                     (today, ev_ts >= start_today),
+                    (five_h, ev_ts >= start_five_hours),
                 ):
                     if not ok:
                         continue
@@ -524,9 +730,11 @@ def collect_declarative_usage(
     )
     notes = [f"声明式日志扫描（{files_read} 个本地文件，只读且不碰凭据）"] if files_read else []
     return {
+        "fiveHour": five_h,
         "today": today,
         "week": week,
         "month": month,
+        "calendarMonth": cal_month,
         "all": all_b,
         "lastUsed": last_iso,
         "windows": [],
@@ -539,13 +747,16 @@ def scaffold_manifest(
     *,
     name: Optional[str] = None,
     binary: Optional[str] = None,
+    schema_version: int = SCHEMA_VERSION,
+    transport: str = "cli",
 ) -> Dict[str, Any]:
-    """Generates a valid schema_version=1 declarative provider template."""
+    """Generates a valid schema_version=2 (or 1) declarative/ACP provider template."""
     pid = provider_id.strip().lower()
     display = (name or pid.title()).strip()
     bin_name = (binary or pid).strip()
-    return {
-        "schema_version": SCHEMA_VERSION,
+    use_acp = transport == "acp-stdio"
+    manifest: Dict[str, Any] = {
+        "schema_version": schema_version if schema_version in SUPPORTED_SCHEMA_VERSIONS else SCHEMA_VERSION,
         "id": pid,
         "name": display,
         "short": display[:12],
@@ -564,7 +775,15 @@ def scaffold_manifest(
         },
         "probe": {
             "version_args": ["--version"],
-            "capabilities": ["invoke", "usage_declarative"],
+            "capabilities": ["invoke", "stream", "acp_v1"] if use_acp else ["invoke", "usage_declarative"],
+        },
+        "capabilities": {
+            "modes": ["readonly", "write", "worktree"],
+            "transport": "acp-stdio" if use_acp else "cli",
+            "supports_streaming": use_acp,
+            "supports_cancel": True,
+            "supports_session_resume": use_acp,
+            "supports_tool_control": use_acp,
         },
         "quota": {
             "type": "plan",
@@ -595,8 +814,8 @@ def scaffold_manifest(
             "options": [],
         },
         "invoke": {
-            "adapter": "declarative",
-            "stream_format": "text",
+            "adapter": "acp" if use_acp else "declarative",
+            "stream_format": "stream-json" if use_acp else "text",
             "base_args": ["-p", "{prompt}"],
             "model_flag": "--model",
             "effort_flag": None,
@@ -608,3 +827,12 @@ def scaffold_manifest(
             "env_allowlist": [],
         },
     }
+    if use_acp:
+        manifest["acp"] = {
+            "protocol": "acp-v1",
+            "command_args": ["acp"],
+            "transport": "stdio-jsonrpc",
+            "fallback_to_cli": True,
+            "init_timeout_sec": 15,
+        }
+    return manifest

@@ -1,6 +1,6 @@
 cask "agenthub" do
-  version "0.8.1"
-  sha256 "1a60c9ba772a9060c25a98c5f975eda577f415ab009a94c3ae0d6a71fd50cee9"
+  version "0.10.0"
+  sha256 "c8cf6e2113a6049c7373545d0542b8b5d6057d0a2073732d90ae0f52939c904f"
 
   url "https://github.com/hengjie0712-create/agent-hub/releases/download/v#{version}/AgentHub-#{version}-universal.dmg"
   name "Agent Hub"

@@ -1,4 +1,4 @@
-"""Agent Hub v0.8 unified orchestration, context watchdog/handoff, long-running/loop engine, declarative provider registry, telemetry, Studio server, and MCP engine."""
+"""Agent Hub v0.9 unified orchestration, Pet Companion chat, cross-agent memory & proactive feedback, context watchdog/handoff, long-running/loop engine, declarative provider registry, telemetry, Studio server, and MCP engine."""
 
 from __future__ import annotations
 
@@ -12,7 +12,24 @@ from typing import Any, Dict, List, Optional
 
 from . import providers as _providers
 
-VERSION = "0.8.1"
+
+def _load_version() -> str:
+    candidates = [
+        Path(__file__).resolve().parent.parent / "VERSION",
+        Path(__file__).resolve().parent / "VERSION",
+    ]
+    for cand in candidates:
+        try:
+            if cand.is_file():
+                val = cand.read_text(encoding="utf-8").strip()
+                if val:
+                    return val
+        except OSError:
+            pass
+    return "0.9.0"
+
+
+VERSION = _load_version()
 DEFAULT_HOST = "127.0.0.1"
 DEFAULT_PORT = 17890
 

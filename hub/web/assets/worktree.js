@@ -33,7 +33,16 @@ window.AgentHubWorktree = (function () {
     try {
       const data = await window.AgentHubAPI.request(`/api/worktrees/${encodeURIComponent(wtId)}/diff`);
       titleEl.textContent = `${data.agent_id} · ${data.branch_name}`;
-      metaEl.textContent = `状态: ${data.status} | 领先提交: ${data.ahead_commits} | 变更文件: ${(data.files || []).length} | ${data.worktree_path}`;
+      const vStatus = data.verification_status ? ` | 验收: ${data.verification_status}` : '';
+      metaEl.textContent = `状态: ${data.status}${vStatus} | 领先提交: ${data.ahead_commits} | 变更文件: ${(data.files || []).length} | ${data.worktree_path}`;
+      const vsEl = document.getElementById('wt-verify-status');
+      if (vsEl) {
+        if (data.verification && data.verification.status) {
+          renderVerifyStatus(vsEl, data.verification, deps.esc);
+        } else {
+          vsEl.style.display = 'none';
+        }
+      }
       viewEl.innerHTML = renderDiffHtml(data.diff || data.stat || '', deps.esc);
     } catch (err) {
       metaEl.textContent = '加载失败';
@@ -79,9 +88,53 @@ window.AgentHubWorktree = (function () {
     }
   }
 
+  function renderVerifyStatus(el, ver, esc) {
+    if (!el || !ver) return;
+    const passed = ver.status === 'passed';
+    el.style.display = 'block';
+    el.style.borderColor = passed ? 'var(--ok, #16a34a)' : 'var(--danger, #dc2626)';
+    const parts = [`<strong>${passed ? '✓ 验收通过' : '✗ 验收未通过'}</strong> (${esc(ver.status || '')})`];
+    if (ver.command) {
+      parts.push(`cmd rc=${esc(String(ver.command.exit_code))}: ${esc((ver.command.output || '').slice(0, 260))}`);
+    }
+    if (ver.review) {
+      parts.push(`review [${esc(ver.review.reviewer_agent || '')}] ${esc(ver.review.verdict || '')}`);
+    }
+    el.innerHTML = parts.join(' · ');
+  }
+
+  async function verify(wtId, deps) {
+    const id = wtId || currentWtId;
+    if (!id) return;
+    const cmdInput = document.getElementById('wt-verify-cmd');
+    const vsEl = document.getElementById('wt-verify-status');
+    const vcmd = (cmdInput?.value || '').trim();
+    if (vsEl) {
+      vsEl.style.display = 'block';
+      vsEl.textContent = '正在执行独立验收…';
+    }
+    try {
+      const payload = vcmd ? { verify_cmd: vcmd } : {};
+      const res = await window.AgentHubAPI.request(`/api/worktrees/${encodeURIComponent(id)}/verify`, {
+        method: 'POST',
+        body: JSON.stringify(payload)
+      });
+      if (vsEl && res.verification) renderVerifyStatus(vsEl, res.verification, deps.esc);
+      deps.toast(res.ok ? '独立验收通过' : (res.error || '独立验收未通过'));
+      await deps.refreshAll(false);
+    } catch (err) {
+      if (vsEl) {
+        vsEl.style.display = 'block';
+        vsEl.textContent = `验收失败：${err.message}`;
+      }
+      deps.toast(`验收失败：${err.message}`);
+    }
+  }
+
   return {
     openDiff,
     closeDiff,
+    verify,
     merge,
     discard,
     getCurrentId: () => currentWtId

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import os
 import signal
 import subprocess
@@ -13,7 +14,16 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional, Tuple
 
 from . import AGENT_META, events, resolve_python
-from .adapters import apply_agent_persona, cancel_run_processes, clear_cancel_flag, is_cancelled, normalize_model_spec, run_agent
+from .adapters import (
+    apply_agent_persona,
+    cancel_run_processes,
+    clear_cancel_flag,
+    is_cancelled,
+    normalize_model_spec,
+    parse_model_spec,
+    run_agent,
+)
+from .timeouts import compute_timeout_policy
 from .db import (
     consume_steering,
     create_step,
@@ -32,8 +42,21 @@ _STOP_CHECK_SLICE = 1.0
 _MAX_LONG_TIMEOUT_SEC = 43200  # 12h
 _MAX_IDLE_TIMEOUT_SEC = 3600   # 1h
 _MAX_LOOP_ROUNDS = 100
+_MAX_CONSECUTIVE_FAILURES = 5
 _PAUSED_RUNS_LOCK = threading.Lock()
 _PAUSED_RUNS = set()
+
+
+def _has_stop_marker_line(text: str, marker: str) -> bool:
+    """Matches stop_marker only as a standalone trimmed line (optional surrounding backticks/asterisks)."""
+    m = (marker or "").strip()
+    if not m or not text:
+        return False
+    for raw_line in text.splitlines():
+        line = raw_line.strip().strip("`").strip("*").strip()
+        if line == m:
+            return True
+    return False
 
 
 def _parse_iso_utc(raw: Optional[str]) -> Optional[datetime]:
@@ -62,14 +85,15 @@ def _is_pid_alive(pid: Optional[int]) -> bool:
         return False
 
 
-def _emit_run(run: Optional[Dict[str, Any]]) -> None:
+def _emit_run(run: Optional[Dict[str, Any]], final_output: str = "") -> None:
     if not run:
         return
+    status = str(run.get("status") or "")
     events.publish(
         "run_update",
         {
             "run_id": run.get("id"),
-            "status": run.get("status"),
+            "status": status,
             "kind": run.get("kind"),
             "title": run.get("title"),
             "agents": run.get("agents") or [],
@@ -80,6 +104,12 @@ def _emit_run(run: Optional[Dict[str, Any]]) -> None:
             "finished_at": run.get("finished_at"),
         },
     )
+    if status in ("succeeded", "failed", "cancelled"):
+        try:
+            from .companion import sync_run_completion
+            sync_run_completion(str(run.get("id") or ""), status, final_output or str(run.get("synthesis_text") or ""))
+        except Exception:
+            pass
 
 
 def _emit_step(
@@ -90,22 +120,23 @@ def _emit_step(
     status: str,
     elapsed_ms: int,
     output_text: str = "",
+    phase_meta: Optional[Dict[str, Any]] = None,
 ) -> None:
     capped = (output_text or "")[:16000]
     clean = " ".join(capped.split())
     snippet = clean if len(clean) <= 220 else clean[-220:]
-    events.publish(
-        "step_progress",
-        {
-            "run_id": run_id,
-            "step_id": step_id,
-            "agent_id": agent_id,
-            "status": status,
-            "elapsed_ms": int(max(0, elapsed_ms)),
-            "snippet": snippet,
-            "output_text": capped,
-        },
-    )
+    payload: Dict[str, Any] = {
+        "run_id": run_id,
+        "step_id": step_id,
+        "agent_id": agent_id,
+        "status": status,
+        "elapsed_ms": int(max(0, elapsed_ms)),
+        "snippet": snippet,
+        "output_text": capped,
+    }
+    if phase_meta is not None:
+        payload["phase_meta"] = phase_meta
+    events.publish("step_progress", payload)
 
 
 def _check_guardrail(agent_id: str, budgets: Dict[str, Dict[str, Any]], min_quota_pct: float) -> Tuple[bool, str]:
@@ -255,24 +286,41 @@ def execute_worker_run(run_id: str) -> int:
     )
     _emit_run(run)
 
-    # Reuse existing worktree path on resume, or create a fresh one on round 1.
+    # Fail closed on missing/invalid project directory for write/worktree modes (AH-01).
+    if mode in ("write", "worktree"):
+        from .orchestrator import validate_write_worktree_target
+        try:
+            project_path = validate_write_worktree_target(mode, project_path)
+        except Exception as exc:
+            st = create_step(run_id=run_id, round_num=1, round_label="目录/Worktree 校验失败", agent_id=agent_id, status="failed")
+            update_step(st["id"], error_text=str(exc), finished_at=utc_now())
+            _emit_run(update_run(run_id, guard_not_cancelled=True, status="failed", outcome="failed", stop_reason="invalid_worktree", pause_reason=str(exc), finished_at=utc_now()))
+            return 1
+
+    # Reuse existing worktree path on resume (after verifying Git root), or create a fresh one on round 1.
     cwd = project_path or str(Path.cwd())
     wt_path = cfg.get("worktree_path")
-    if mode == "worktree" and not (wt_path and os.path.isdir(wt_path)):
-        if project_path and os.path.isdir(project_path):
+    if mode == "worktree":
+        if wt_path:
+            if not os.path.isdir(wt_path):
+                st = create_step(run_id=run_id, round_num=1, round_label="Worktree 丢失", agent_id=agent_id, status="failed")
+                update_step(st["id"], error_text=f"隔离 worktree 不存在，已拒绝回退写入主目录：{wt_path}", finished_at=utc_now())
+                _emit_run(update_run(run_id, guard_not_cancelled=True, status="failed", outcome="failed", stop_reason="missing_worktree", finished_at=utc_now()))
+                return 1
+        else:
             try:
                 created = create_run_worktrees(run_id, project_path, [agent_id])
                 wt_path = created.get(agent_id)
-                if wt_path:
-                    cfg["worktree_path"] = wt_path
-                    import json as _json
-                    update_run(run_id, loop_config_json=_json.dumps(cfg, ensure_ascii=False))
+                if not wt_path or not os.path.isdir(wt_path):
+                    raise RuntimeError("未能创建隔离 worktree")
+                cfg["worktree_path"] = wt_path
+                import json as _json
+                update_run(run_id, loop_config_json=_json.dumps(cfg, ensure_ascii=False))
             except Exception as exc:
                 st = create_step(run_id=run_id, round_num=1, round_label="Worktree 初始化失败", agent_id=agent_id, status="failed")
                 update_step(st["id"], error_text=str(exc), finished_at=utc_now())
-                _emit_run(update_run(run_id, status="failed", finished_at=utc_now()))
+                _emit_run(update_run(run_id, guard_not_cancelled=True, status="failed", outcome="failed", stop_reason="worktree_init_failed", finished_at=utc_now()))
                 return 1
-    if wt_path and os.path.isdir(wt_path):
         cwd = wt_path
 
     # Determine resume round & latest succeeded output checkpoint from hub.db
@@ -280,12 +328,18 @@ def execute_worker_run(run_id: str) -> int:
     completed_rounds = [int(s["round_num"]) for s in existing_steps if s.get("status") == "succeeded"]
     start_round = (max(completed_rounds) + 1) if completed_rounds else 1
     last_output = ""
+    recent_results: List[bool] = []
+    for s in existing_steps:
+        if s.get("status") in ("succeeded", "failed", "partial"):
+            recent_results.append(s.get("status") == "succeeded")
     for s in reversed(existing_steps):
         if s.get("status") == "succeeded" and s.get("output_text"):
             last_output = str(s["output_text"])
             break
 
     any_succeeded = bool(completed_rounds)
+    any_failed = any(not x for x in recent_results)
+    consecutive_failures = 0
     for round_num in range(start_round, max_rounds + 1):
         ctrl = _is_paused_or_stopped(run_id)
         if ctrl == "paused":
@@ -311,6 +365,24 @@ def execute_worker_run(run_id: str) -> int:
             stop_marker=stop_marker,
         )
         m_spec = normalize_model_spec(agent_id, str(models.get(agent_id) or (budgets.get(agent_id) or {}).get("default_model") or ""))
+        _, parsed_eff, _ = parse_model_spec(agent_id, m_spec or "")
+        final_prompt = apply_agent_persona(
+            prompt,
+            agent_id,
+            budgets,
+            role_label=str((budgets.get(agent_id) or {}).get("role_hint") or ""),
+        )
+        policy = compute_timeout_policy(
+            agent_id,
+            effort=parsed_eff,
+            mode=exec_mode,
+            allow_read_tools=allow_read_tools,
+            prompt_chars=len(final_prompt),
+            execution_profile=profile,
+            timeout_preset=str(cfg.get("timeout_preset") or "auto"),
+            explicit_idle_sec=idle_timeout_sec,
+            explicit_max_sec=max_timeout_sec,
+        )
         rlabel = (
             f"长程单次 · {AGENT_META.get(agent_id, {}).get('short', agent_id)}"
             if profile == "long"
@@ -328,14 +400,35 @@ def execute_worker_run(run_id: str) -> int:
         )
         sid = step["id"]
         started_m = time.monotonic()
-        update_step(sid, started_at=utc_now(), last_activity_at=utc_now())
+        init_phase = {
+            "phase": "thinking",
+            "label": "深度思考/等待首字",
+            "extensions_used": 0,
+            "effective_wall_sec": policy.soft_wall_timeout_sec,
+            "soft_wall_sec": policy.soft_wall_timeout_sec,
+            "hard_wall_sec": policy.hard_wall_timeout_sec,
+            "first_byte_sec": policy.first_byte_timeout_sec,
+            "idle_sec": policy.idle_timeout_sec,
+            "policy_summary": policy.summary,
+            "elapsed_sec": 0,
+        }
+        update_step(
+            sid,
+            started_at=utc_now(),
+            last_activity_at=utc_now(),
+            phase_meta_json=json.dumps(init_phase, ensure_ascii=False),
+        )
         touch_run_heartbeat(run_id)
-        _emit_step(run_id=run_id, step_id=sid, agent_id=agent_id, status="running", elapsed_ms=0)
+        _emit_step(run_id=run_id, step_id=sid, agent_id=agent_id, status="running", elapsed_ms=0, phase_meta=init_phase)
 
         last_flush = [-10.0]
         last_emit = [-10.0]
+        last_phase_flush = [-10.0]
+        latest_text = [""]
+        latest_phase: List[Dict[str, Any]] = [init_phase]
 
         def _on_progress(partial: str) -> None:
+            latest_text[0] = partial
             now_m = time.monotonic()
             elapsed_ms = int((now_m - started_m) * 1000)
             if (now_m - last_flush[0]) >= 2.0:
@@ -344,7 +437,16 @@ def execute_worker_run(run_id: str) -> int:
                 touch_run_heartbeat(run_id)
             if (now_m - last_emit[0]) >= 0.8:
                 last_emit[0] = now_m
-                _emit_step(run_id=run_id, step_id=sid, agent_id=agent_id, status="running", elapsed_ms=elapsed_ms, output_text=partial)
+                _emit_step(run_id=run_id, step_id=sid, agent_id=agent_id, status="running", elapsed_ms=elapsed_ms, output_text=partial, phase_meta=latest_phase[0])
+
+        def _on_phase(meta: Dict[str, Any]) -> None:
+            latest_phase[0] = dict(meta)
+            now_m = time.monotonic()
+            elapsed_ms = int((now_m - started_m) * 1000)
+            if (now_m - last_phase_flush[0]) >= 2.0 or meta.get("extensions_used", 0) > 0:
+                last_phase_flush[0] = now_m
+                update_step(sid, last_activity_at=utc_now(), phase_meta_json=json.dumps(meta, ensure_ascii=False))
+            _emit_step(run_id=run_id, step_id=sid, agent_id=agent_id, status="running", elapsed_ms=elapsed_ms, output_text=latest_text[0], phase_meta=meta)
 
         def _on_heartbeat() -> None:
             touch_run_heartbeat(run_id)
@@ -354,12 +456,6 @@ def execute_worker_run(run_id: str) -> int:
                 _mark_paused_local(run_id)
                 cancel_run_processes(run_id)
 
-        final_prompt = apply_agent_persona(
-            prompt,
-            agent_id,
-            budgets,
-            role_label=str((budgets.get(agent_id) or {}).get("role_hint") or ""),
-        )
         res = run_agent(
             agent_id,
             final_prompt,
@@ -367,10 +463,10 @@ def execute_worker_run(run_id: str) -> int:
             mode=exec_mode,
             allow_read_tools=allow_read_tools,
             model=m_spec or None,
-            idle_timeout_sec=idle_timeout_sec,
-            max_timeout_sec=max_timeout_sec,
+            timeout_policy=policy,
             on_progress=_on_progress,
             on_heartbeat=_on_heartbeat,
+            on_phase=_on_phase,
             run_id=run_id,
             long_run=True,
         )
@@ -413,7 +509,13 @@ def execute_worker_run(run_id: str) -> int:
             ))
             return 0
 
-        st_status = "succeeded" if res.ok else "failed"
+        st_status = "succeeded" if res.ok else ("partial" if res.partial_preserved else "failed")
+        final_phase = dict(latest_phase[0])
+        final_phase["phase"] = res.last_phase or st_status
+        final_phase["extensions_used"] = res.extensions_used
+        final_phase["elapsed_sec"] = int(max(0, round(res.duration_ms / 1000.0)))
+        if res.partial_preserved:
+            final_phase["label"] = "已保留部分结果"
         update_step(
             sid,
             status=st_status,
@@ -422,6 +524,7 @@ def execute_worker_run(run_id: str) -> int:
             error_text=res.error_text,
             duration_ms=res.duration_ms,
             command_preview=res.command_preview,
+            phase_meta_json=json.dumps(final_phase, ensure_ascii=False),
             last_activity_at=utc_now(),
             finished_at=utc_now(),
         )
@@ -432,23 +535,97 @@ def execute_worker_run(run_id: str) -> int:
             status=st_status,
             elapsed_ms=res.duration_ms,
             output_text=res.output_text or res.error_text,
+            phase_meta=final_phase,
         )
 
-        if res.ok:
+        if res.ok or res.partial_preserved:
             any_succeeded = True
+            recent_results.append(bool(res.ok))
+            if not res.ok:
+                any_failed = True
+            consecutive_failures = 0
             last_output = res.output_text
-            if stop_marker and stop_marker in (res.output_text or ""):
+            if res.ok and _has_stop_marker_line(res.output_text or "", stop_marker):
+                vcmd = str(cfg.get("verify_cmd") or run.get("verify_cmd") or "").strip()
+                vagent = str(cfg.get("verify_agent") or "").strip().lower()
+                vtmo = max(15, min(int(cfg.get("verify_timeout_sec") or 180), 1800))
+                if vcmd or vagent:
+                    from .verifier import verify_target
+                    vr = verify_target(
+                        target_dir=cwd,
+                        verify_cmd=vcmd or None,
+                        verify_agent=vagent or None,
+                        writer_agent=agent_id,
+                        goal_prompt=run.get("prompt") or "",
+                        timeout_sec=vtmo,
+                    )
+                    if vr["status"] == "passed":
+                        _emit_run(update_run(
+                            run_id,
+                            guard_not_cancelled=True,
+                            status="succeeded",
+                            control_state="stopped",
+                            outcome="complete",
+                            stop_reason="verified_complete",
+                            verification_json=json.dumps({"status": "passed", "results": {agent_id: vr}}, ensure_ascii=False),
+                            synthesis_text=f"第 {round_num} 轮检测到完成标记 `{stop_marker}` 且通过独立验收，已收敛完成。",
+                            finished_at=utc_now(),
+                        ))
+                        return 0
+                    # Verification failed: reject premature stop marker and feed failure into next round
+                    err_parts = []
+                    if vr.get("command") and not vr["command"].get("ok"):
+                        err_parts.append(f"命令失败 (rc={vr['command'].get('exit_code')}): {vr['command'].get('output', '')[:1200]}")
+                    if vr.get("review") and not vr["review"].get("ok"):
+                        err_parts.append(f"复核未通过 ({vr['review'].get('verdict')}): {vr['review'].get('output', '')[:1200]}")
+                    v_msg = "\n".join(err_parts) or "独立验收未通过"
+                    update_run(
+                        run_id,
+                        verification_json=json.dumps({"status": "failed", "results": {agent_id: vr}}, ensure_ascii=False),
+                    )
+                    last_output = (last_output + f"\n\n[独立验收失败，请修复后再输出 {stop_marker}]\n{v_msg}").strip()
+                    update_step(sid, error_text=f"完成标记被独立验收拦截：{v_msg[:400]}")
+                else:
+                    _emit_run(update_run(
+                        run_id,
+                        guard_not_cancelled=True,
+                        status="succeeded",
+                        control_state="stopped",
+                        outcome="complete",
+                        stop_reason="stop_marker_reached",
+                        synthesis_text=f"第 {round_num} 轮检测到完成标记 `{stop_marker}`，已提前收敛完成。",
+                        finished_at=utc_now(),
+                    ))
+                    return 0
+        elif profile == "long":
+            _emit_run(update_run(run_id, guard_not_cancelled=True, status="failed", control_state="stopped", outcome="failed", stop_reason="step_failed", finished_at=utc_now()))
+            return 1
+        else:
+            any_failed = True
+            recent_results.append(False)
+            consecutive_failures += 1
+            if consecutive_failures >= _MAX_CONSECUTIVE_FAILURES:
+                err_excerpt = (res.error_text or "未知错误").strip().replace("\n", " ")[:120]
                 _emit_run(update_run(
                     run_id,
-                    status="succeeded",
-                    control_state="stopped",
-                    synthesis_text=f"第 {round_num} 轮检测到完成标记 `{stop_marker}`，已提前收敛完成。",
-                    finished_at=utc_now(),
+                    status="paused",
+                    control_state="paused",
+                    outcome="paused",
+                    stop_reason="consecutive_failures",
+                    pause_reason=f"连续 {consecutive_failures} 轮执行失败（最近错误：{err_excerpt}），已自动暂停保护",
                 ))
                 return 0
-        elif profile == "long":
-            _emit_run(update_run(run_id, status="failed", control_state="stopped", finished_at=utc_now()))
-            return 1
+            if len(recent_results) >= 10 and sum(1 for x in recent_results[-10:] if not x) >= 6:
+                fails_10 = sum(1 for x in recent_results[-10:] if not x)
+                _emit_run(update_run(
+                    run_id,
+                    status="paused",
+                    control_state="paused",
+                    outcome="paused",
+                    stop_reason="rolling_failure_rate",
+                    pause_reason=f"近 10 轮中失败 {fails_10} 轮，触发滚动失败率熔断暂停（请核对目标与错误后恢复）",
+                ))
+                return 0
 
         # Wait between loop rounds in 1-second slices for instant Pause / Cancel response
         if round_num < max_rounds and interval_sec > 0:
@@ -468,8 +645,43 @@ def execute_worker_run(run_id: str) -> int:
                     return 0
             update_run(run_id, pause_reason="")
 
-    final_status = "succeeded" if any_succeeded else "failed"
-    _emit_run(update_run(run_id, status=final_status, control_state="stopped", finished_at=utc_now()))
+    extra_final: Dict[str, Any] = {}
+    if any_succeeded:
+        final_status = "succeeded"
+        final_outcome = "partial" if (any_failed or (profile == "loop" and stop_marker)) else "complete"
+        final_stop = "rounds_exhausted_partial" if final_outcome == "partial" else "completed"
+        vcmd_f = str(cfg.get("verify_cmd") or run.get("verify_cmd") or "").strip()
+        vagent_f = str(cfg.get("verify_agent") or "").strip().lower()
+        if mode in ("write", "worktree") and (vcmd_f or vagent_f):
+            from .verifier import verify_target
+            vr_f = verify_target(
+                target_dir=cwd,
+                verify_cmd=vcmd_f or None,
+                verify_agent=vagent_f or None,
+                writer_agent=agent_id,
+                goal_prompt=run.get("prompt") or "",
+                timeout_sec=max(15, min(int(cfg.get("verify_timeout_sec") or 180), 1800)),
+            )
+            extra_final["verification_json"] = json.dumps({"status": vr_f["status"], "results": {agent_id: vr_f}}, ensure_ascii=False)
+            if vr_f["status"] != "passed":
+                final_status = "failed"
+                final_outcome = "verification_failed"
+                final_stop = "verification_failed"
+                extra_final["synthesis_text"] = "执行完成，但最终独立验收未通过，请检查 verification 详情。"
+    else:
+        final_status = "failed"
+        final_outcome = "failed"
+        final_stop = "all_rounds_failed"
+    _emit_run(update_run(
+        run_id,
+        guard_not_cancelled=True,
+        status=final_status,
+        control_state="stopped",
+        outcome=final_outcome,
+        stop_reason=final_stop,
+        finished_at=utc_now(),
+        **extra_final,
+    ), final_output=last_output)
     return 0 if any_succeeded else 1
 
 

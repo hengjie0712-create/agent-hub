@@ -563,11 +563,24 @@ struct FleetAgentCard: View {
         let rem = q?.remainingPercent.map { max(0, min(100, $0)) } ?? model.lowestRemainingQuota(for: state.id)
         let src = q?.source ?? (rem != nil ? "official" : "none")
         let microText: String = {
-            if src == "official" { return "官方" }
-            if src == "plan_budget" { return "套餐" }
-            return ""
+            switch src {
+            case "official": return "官方"
+            case "calibrated": return "已校准"
+            case "observed_limit": return "触限"
+            case "custom": return "自定义"
+            case "estimated", "plan_budget": return "估算"
+            default: return ""
+            }
         }()
-        let microColor: Color = (src == "official") ? QuotaPalette.officialBadge : QuotaPalette.planBadge
+        let microColor: Color = {
+            switch src {
+            case "official": return QuotaPalette.officialBadge
+            case "calibrated": return QuotaPalette.coreAccent
+            case "observed_limit": return .red
+            default: return QuotaPalette.planBadge
+            }
+        }()
+        let helpTip = q?.summary ?? q?.basisNote ?? "额度状态"
 
         if let rem {
             VStack(alignment: .leading, spacing: 3) {
@@ -577,7 +590,7 @@ struct FleetAgentCard: View {
                         .foregroundStyle(QuotaPalette.remainingColor(remainingPercent: rem))
                         .monospacedDigit()
                     if !microText.isEmpty {
-                        if let presets = q?.presets, !presets.isEmpty, src == "plan_budget" {
+                        if let presets = q?.presets, !presets.isEmpty, src != "official" {
                             Menu {
                                 Section("套餐额度预设") {
                                     ForEach(presets) { preset in
@@ -603,6 +616,7 @@ struct FleetAgentCard: View {
                 }
                 Bar(fraction: rem / 100.0, color: QuotaPalette.remainingColor(remainingPercent: rem))
             }
+            .help(helpTip)
         } else {
             VStack(alignment: .leading, spacing: 3) {
                 HStack(spacing: 4) {
@@ -621,8 +635,18 @@ struct FleetAgentCard: View {
         let options = hub?.models?.options ?? []
         let currentModel = hub?.models?.currentModel ?? ""
         let currentEffort = hub?.models?.currentEffort ?? ""
+        let supportsAdvisor = hub?.models?.supportsAdvisor ?? false
+        let currentAdvisor = hub?.models?.currentAdvisor ?? ""
+        let defaultAdvisor = hub?.models?.defaultAdvisor ?? ""
+        let advisorOptions = hub?.models?.advisorOptions ?? options
         let isSaving = model.modelSavingAgent == state.id.rawValue
-        let labelText = compactModelLabel(currentModel: currentModel, currentEffort: currentEffort)
+        let labelText = compactModelLabel(
+            currentModel: currentModel,
+            currentEffort: currentEffort,
+            supportsAdvisor: supportsAdvisor,
+            currentAdvisor: currentAdvisor,
+            defaultAdvisor: defaultAdvisor
+        )
 
         if options.isEmpty {
             Text(labelText.isEmpty ? (model.hubConnected ? "默认模型" : "—") : labelText)
@@ -633,6 +657,46 @@ struct FleetAgentCard: View {
         } else {
             HStack(spacing: 4) {
                 Menu {
+                    if supportsAdvisor {
+                        let effAdv = currentAdvisor.isEmpty ? defaultAdvisor : currentAdvisor
+                        let advLbl = effAdv == "off" ? "已关闭" : (effAdv.isEmpty ? "默认" : shortAdvisorName(effAdv))
+                        let isDsM4 = (currentModel == "minimax/DeepSeek-Flash" && effAdv == "minimax/MiniMax-M4")
+                        Section("顾问模式 (规划模型)") {
+                            Button {
+                                Task {
+                                    await model.setAgentModel(
+                                        agentId: state.id.rawValue,
+                                        model: "minimax/DeepSeek-Flash",
+                                        effort: "xhigh",
+                                        advisor: "minimax/MiniMax-M4"
+                                    )
+                                }
+                            } label: {
+                                Text(isDsM4 ? "✓ DS 执行 + M4 规划" : "✦ DS 执行 + M4 规划")
+                            }
+                            Menu("规划顾问: \(advLbl)") {
+                                Button {
+                                    Task { await model.setAgentModel(agentId: state.id.rawValue, model: nil, effort: nil, advisor: "") }
+                                } label: {
+                                    Text(currentAdvisor.isEmpty ? "✓ 跟随 CLI 默认" : "跟随 CLI 默认")
+                                }
+                                Button {
+                                    Task { await model.setAgentModel(agentId: state.id.rawValue, model: nil, effort: nil, advisor: "off") }
+                                } label: {
+                                    Text(currentAdvisor == "off" ? "✓ 关闭顾问模式" : "关闭顾问模式")
+                                }
+                                Divider()
+                                ForEach(advisorOptions) { aopt in
+                                    Button {
+                                        Task { await model.setAgentModel(agentId: state.id.rawValue, model: nil, effort: nil, advisor: aopt.id) }
+                                    } label: {
+                                        Text(currentAdvisor == aopt.id ? "✓ \(aopt.label)" : aopt.label)
+                                    }
+                                }
+                            }
+                        }
+                        Divider()
+                    }
                     if let activeOption = options.first(where: { $0.id == currentModel }),
                        let efforts = activeOption.efforts, !efforts.isEmpty {
                         Section("推理强度 (\(activeOption.label))") {
@@ -692,16 +756,33 @@ struct FleetAgentCard: View {
         }
     }
 
-    private func compactModelLabel(currentModel: String, currentEffort: String) -> String {
+    private func shortAdvisorName(_ raw: String) -> String {
+        let tail = raw.split(separator: "/").last.map(String.init) ?? raw
+        return tail.replacingOccurrences(of: "MiniMax-", with: "")
+    }
+
+    private func compactModelLabel(
+        currentModel: String,
+        currentEffort: String,
+        supportsAdvisor: Bool = false,
+        currentAdvisor: String = "",
+        defaultAdvisor: String = ""
+    ) -> String {
         let base = currentModel.trimmingCharacters(in: .whitespaces)
         guard !base.isEmpty else { return "" }
-        let shortened = base
+        let stripped = base
+            .split(separator: "/").last.map(String.init) ?? base
+        let shortened = stripped
             .replacingOccurrences(of: "-individual-coding-plan", with: "")
             .replacingOccurrences(of: "kimi-", with: "Kimi ")
-        if !currentEffort.isEmpty {
-            return "\(shortened) · \(currentEffort)"
+        var text = (currentEffort.isEmpty || currentEffort == "default") ? shortened : "\(shortened) · \(currentEffort)"
+        if supportsAdvisor {
+            let effAdv = currentAdvisor.isEmpty ? defaultAdvisor : currentAdvisor
+            if !effAdv.isEmpty && effAdv != "off" {
+                text += " + 顾问 \(shortAdvisorName(effAdv))"
+            }
         }
-        return shortened
+        return text
     }
 }
 

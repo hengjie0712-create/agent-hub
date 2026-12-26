@@ -14,6 +14,7 @@ window.AgentHubUI = (function () {
     core: 'Command Core',
     queued: '排队中',
     succeeded: 'Done',
+    partial: '部分结果',
     failed: 'Failed',
     cancelled: 'Cancelled'
   };
@@ -179,6 +180,19 @@ window.AgentHubUI = (function () {
     const quickBtn = (tier === 'active' || tier === 'dormant')
       ? `<button class="quick-long-btn" title="向它派发长任务" onclick="event.stopPropagation();window.AgentHubApp.openLauncher('${esc(a.id)}', 'long')">⚡</button>`
       : '';
+    const isPrio = Boolean(a.priorityDispatch || a.budget?.priority_dispatch);
+    const prioOrd = Number(a.priorityOrder || a.budget?.priority_order || 0);
+    const prioBypass = String(a.priorityBypassReason || '');
+    const activePrioCount = (state.overview?.agents || []).filter(x => x.priorityDispatch || x.budget?.priority_dispatch).length;
+    const prioLabel = isPrio
+      ? (prioBypass ? '★ 暂避' : (activePrioCount > 1 && prioOrd ? `★ #${prioOrd}` : '★ 优先'))
+      : '☆';
+    const prioTitle = isPrio
+      ? (prioBypass ? `强制优先（${prioBypass}，已自动跳过）· 点击取消` : '已开启强制优先派发 · 点击取消')
+      : '点击设为强制优先派发（每一轮调度优先派给它）';
+    const prioBtn = isRich
+      ? `<button class="priority-btn ${isPrio ? 'active' : ''} ${prioBypass ? 'bypassed' : ''}" title="${esc(prioTitle)}" onclick="event.stopPropagation();window.AgentHubApp.togglePriority('${esc(a.id)}', ${isPrio ? 'false' : 'true'})">${esc(prioLabel)}</button>`
+      : '';
     let wdBadge = '';
     if (tier === 'core' && state.watchdog?.summary) {
       const ws = state.watchdog.summary;
@@ -187,14 +201,22 @@ window.AgentHubUI = (function () {
     }
 
     if (isRich) {
-      const modelSpec = a.models?.currentSpec || a.models?.currentModel || '默认模型';
+    const fullModelSpec = a.models?.currentSpec || a.models?.currentModel || '默认模型';
+    const modelSpec = formatModelDisplay(a.models) || fullModelSpec;
       const roleChip = a.budget?.role_hint || '通用协作者';
-      const qSrc = a.quota?.source === 'official' ? 'official' : 'plan';
-      const srcTag = qSrc === 'official' ? '官' : '估';
+      const rawSrc = a.quota?.source || 'estimated';
+      const qSrc = rawSrc === 'official' ? 'official' : (rawSrc === 'calibrated' ? 'calibrated' : (rawSrc === 'observed_limit' ? 'observed_limit' : 'plan'));
+      const srcTag = qSrc === 'official' ? '官' : (qSrc === 'calibrated' ? '校' : (qSrc === 'observed_limit' ? '限' : '估'));
+      const srcTitle = qSrc === 'official' ? '官方实时窗口' : (qSrc === 'calibrated' ? '已校准锚点追踪' : (qSrc === 'observed_limit' ? '实测触发 429 限流' : '套餐估算'));
       const todayTok = a.usage?.today?.total || 0;
       const weekTok = a.usage?.week?.total || 0;
+      const todayCr = Number(a.usage?.today?.credits || 0);
+      const monthCr = Number((a.usage?.calendarMonth || a.usage?.month || {}).credits || 0);
+      const isCreditAgent = a.id === 'workbuddy' || a.id === 'qoder';
       const todayUSD = a.costEstimate?.todayUSD || 0;
-      let leftTel = `<span>今日 ${fmtTok(todayTok)} · ${fmtUSD(todayUSD)}</span>`;
+      let leftTel = isCreditAgent && (todayCr > 0 || monthCr > 0)
+        ? `<span>${todayCr > 0 ? `今日 ${todayCr.toFixed(todayCr >= 100 ? 0 : 1)} 积分` : `本月 ${monthCr.toFixed(monthCr >= 100 ? 0 : 1)} 积分`}</span>`
+        : `<span>今日 ${fmtTok(todayTok)} · ${fmtUSD(todayUSD)}</span>`;
       if (a.activeRunCount > 0) {
         leftTel = `<span class="live-txt">⚡ 执行中 ${a.activeRunCount} 任务</span>`;
       } else if (a.budget?.cooldown_active) {
@@ -204,22 +226,23 @@ window.AgentHubUI = (function () {
         ? `<span>${esc(a.pace.shortLabel)}</span>`
         : `<span>7天 ${fmtTok(weekTok)}</span>`;
 
-      return `<div class="agent-row active-rich ${selected ? 'selected' : ''}" onclick="window.AgentHubApp.selectAgent('${esc(a.id)}')">
+      return `<div class="agent-row active-rich ${selected ? 'selected' : ''} ${isPrio ? 'priority-pinned' : ''} ${prioBypass ? 'priority-bypassed' : ''}" onclick="window.AgentHubApp.selectAgent('${esc(a.id)}')">
         <div class="agent-row-top">
           ${renderAgentIcon(a.id, 26)}
           <div class="agent-row-info">
             <div class="agent-row-name">${esc(a.name)}${a.running ? ' <span class="gui-dot" title="桌面端运行中"></span>' : ''}${hasCustomPrompt ? '<span class="agent-md-badge" title="已配置专属 Markdown 角色指导">MD</span>' : ''}</div>
           </div>
+          ${prioBtn}
           ${quickBtn}
           <span class="state-dot ${dotCls}"></span>
         </div>
         <div class="agent-row-meta">
-          <span class="agent-model-pill" title="${esc(modelSpec)}">${esc(modelSpec)}</span>
+          <span class="agent-model-pill" title="${esc(fullModelSpec)}">${esc(modelSpec)}</span>
           <span class="agent-role-chip" title="${esc(roleChip)}">${esc(roleChip)}</span>
         </div>
         <div class="mini-quota" style="padding-left:34px">
           <div class="mini-bar-bg"><div class="mini-bar-fg" style="width:${barWidth}%;background:${remBarColor(rem)}"></div></div>
-          <span class="mini-src-tag ${qSrc}" title="${qSrc === 'official' ? '官方实时窗口' : '套餐估算'}">${srcTag}</span>
+          <span class="mini-src-tag ${qSrc}" title="${srcTitle}">${srcTag}</span>
           <span class="mini-pct" style="min-width:30px">${esc(pctTxt)}</span>
         </div>
         <div class="agent-telemetry-row">${leftTel}${rightTel}</div>
@@ -344,12 +367,12 @@ window.AgentHubUI = (function () {
       return String(b.last_modified_at || '').localeCompare(String(a.last_modified_at || ''));
     });
 
-    const TOP_N = 5;
+    const TOP_N = 3;
     const extraCount = Math.max(0, sorted.length - TOP_N);
     const visible = showIdle ? sorted : sorted.slice(0, TOP_N);
 
-    const redTok = Number(cfg.red_tokens || 650000);
-    const yellowTok = Number(cfg.yellow_tokens || 450000);
+    const redTok = Number(cfg.red_tokens || 400000);
+    const yellowTok = Number(cfg.yellow_tokens || 300000);
     const archiveDays = Number(cfg.archive_after_days || 3);
 
     function renderSessionCard(s) {
@@ -431,7 +454,7 @@ window.AgentHubUI = (function () {
       : `<div class="wd-empty">${filtered.length ? '当前筛选下没有活跃窗口' : `暂未检测到近 ${archiveDays} 天内的 Antigravity 顶层会话`}</div>`;
 
     const foldToggle = extraCount > 0
-      ? `<button class="link-btn" onclick="window.AgentHubApp.toggleWatchdogIdle()">${showIdle ? '收起其余窗口（仅看最近 5 个）' : `展开其余 ${extraCount} 个较早窗口`}</button>`
+      ? `<button class="link-btn" onclick="window.AgentHubApp.toggleWatchdogIdle()">${showIdle ? '收起其余窗口（仅看最近 3 个）' : `展开其余 ${extraCount} 个较早窗口`}</button>`
       : '<span></span>';
 
     const statusBadge = sum.redCount > 0
@@ -454,14 +477,14 @@ window.AgentHubUI = (function () {
       <div class="wd-tip">💡 傻瓜续接：打开同项目新窗口后直接输入 <code>/handoff</code> 或「接着上次做」即可零复制续接；在旧窗口说「帮我交接开新窗」可自动建窗。</div>
       <div class="wd-filters">${filterPills}</div>
       <div class="wd-list">${cardsHtml}</div>
-      <div class="wd-foot">${foldToggle}<span class="muted" style="font-size:11px">阈值：黄灯 ≥${Math.round(yellowTok / 1000)}K · 红灯 ≥${Math.round(redTok / 1000)}K · ${archiveDays}天无对话自动归档</span></div>
+      <div class="wd-foot">${foldToggle}<span class="muted" style="font-size:11px">阈值：黄灯 ≥${Math.round(yellowTok / 1000)}K · 红灯 ≥${Math.round(redTok / 1000)}K · 对话已归档或 ${archiveDays} 天无对话自动归档</span></div>
     </section>`;
   }
 
   function renderRecentRunsSection(state) {
     const runs = Array.isArray(state.runs) ? state.runs : [];
     const showAll = Boolean(state.overviewShowAllRuns);
-    const TOP_N = 5;
+    const TOP_N = 3;
     const visible = showAll ? runs : runs.slice(0, TOP_N);
     const extra = Math.max(0, runs.length - TOP_N);
 
@@ -510,7 +533,7 @@ window.AgentHubUI = (function () {
     }).join('');
 
     const toggleHtml = extra > 0
-      ? `<div class="wd-foot"><button class="link-btn" onclick="window.AgentHubApp.toggleOverviewAllRuns()">${showAll ? '收起较早任务（仅看最近 5 条）' : `展开其余 ${extra} 条较早任务`}</button><span></span></div>`
+      ? `<div class="wd-foot"><button class="link-btn" onclick="window.AgentHubApp.toggleOverviewAllRuns()">${showAll ? '收起较早任务（仅看最近 3 条）' : `展开其余 ${extra} 条较早任务`}</button><span></span></div>`
       : '';
 
     return `<section class="recent-runs-section">
@@ -652,7 +675,7 @@ window.AgentHubUI = (function () {
       run.id, run.status, run.synthesis_text, run.pause_reason,
       (run.steering_queue || []).length,
       wts.map(w => [w.id, w.status, w.diff_stat?.length || 0]),
-      (run.steps || []).map(s => [s.id, s.status, s.output_text?.length || 0, s.duration_ms || 0, s.error_text || '', state.expandedSteps.has(String(s.id)), state.rawSteps.has(String(s.id))])
+      (run.steps || []).map(s => [s.id, s.status, s.output_text?.length || 0, s.duration_ms || 0, s.error_text || '', s.phase_meta?.label || '', s.phase_meta?.extensions_used || 0, state.expandedSteps.has(String(s.id)), state.rawSteps.has(String(s.id))])
     ]);
     if (sig === state.lastLaneSig) return;
     state.lastLaneSig = sig;
@@ -700,16 +723,27 @@ window.AgentHubUI = (function () {
             : `<div class="lane-body ${expanded || !hasLong ? '' : 'collapsed'}" data-snippet-step="${esc(sid)}">${MD.render(text)}</div>`)
         : (isStepRun ? `<div class="lane-raw" data-snippet-step="${esc(sid)}" style="color:var(--dim)">等待流式输出…</div>` : '');
 
+      const pmeta = state.stepPhaseMeta?.[sid] || s.phase_meta || {};
+      const extUsed = Number(pmeta.extensions_used || 0);
+      const showPhase = (isStepRun && pmeta.label) || extUsed > 0;
+      const phaseTxt = isStepRun ? (pmeta.label || '运行中') : (extUsed > 0 ? `已续期 ×${extUsed}` : '');
+      const phaseCls = (pmeta.phase === 'extended' || extUsed > 0) ? 'extended' : '';
+      const phaseTip = pmeta.policy_summary ? `${pmeta.policy_summary}${pmeta.hard_wall_sec ? ` (软限 ${pmeta.effective_wall_sec || pmeta.soft_wall_sec}s / 硬顶 ${pmeta.hard_wall_sec}s)` : ''}` : '';
+      const phaseBadgeHtml = showPhase
+        ? `<span class="phase-badge ${phaseCls}" data-phase-step="${esc(sid)}" title="${esc(phaseTip)}">${esc(phaseTxt)}</span>`
+        : `<span class="phase-badge" data-phase-step="${esc(sid)}" style="display:none"></span>`;
+
       html += `<div class="lane ${esc(s.status)}" id="board-step-${esc(sid)}" data-step-id="${esc(sid)}">
         <div class="lane-head">
           <div class="lane-agent">
-            <span class="state-dot ${isStepRun ? 'working' : (s.status === 'succeeded' ? 'ready' : (s.status === 'failed' ? 'cooldown' : 'dormant'))}"></span>
+            <span class="state-dot ${isStepRun ? 'working' : (s.status === 'succeeded' ? 'ready' : (s.status === 'partial' ? 'warn' : (s.status === 'failed' ? 'cooldown' : 'dormant')))}"></span>
             ${renderAgentIcon(s.agent_id, 24)}
             <span>${esc(agent?.name || s.agent_id)}</span>
             ${s.role_label ? `<span class="lane-tag">${esc(s.role_label)}</span>` : ''}
             ${s.model ? `<span class="lane-tag">${esc(s.model)}</span>` : ''}
           </div>
           <div class="lane-right">
+            ${phaseBadgeHtml}
             <span class="lane-timer" data-timer-step="${esc(sid)}" data-running="${isStepRun ? '1' : '0'}">${durMs ? fmtDuration(durMs) : '-'}</span>
             <span class="pill ${esc(s.status)}">${esc(STATUS_MAP[s.status] || s.status)}</span>
           </div>
@@ -760,6 +794,10 @@ window.AgentHubUI = (function () {
 
     const btns = [];
     if (!isCore && tier !== 'uninstalled') {
+      if (tier === 'active') {
+        const isPrioM = Boolean(a.priorityDispatch || b.priority_dispatch);
+        btns.push(`<button class="btn btn-xs btn-prio-member ${isPrioM ? 'active' : ''}" onclick="window.AgentHubApp.togglePriority('${esc(a.id)}', ${isPrioM ? 'false' : 'true'})">${isPrioM ? '★ 取消优先' : '☆ 强制优先'}</button>`);
+      }
       btns.push(`<button class="btn btn-accent btn-xs" onclick="window.AgentHubApp.openLauncher('${esc(a.id)}', 'long')">向它派发长任务</button>`);
       btns.push(`<button class="btn btn-xs" id="btn-ping-${esc(a.id)}" onclick="window.AgentHubApp.pingAgent('${esc(a.id)}')">连通测试</button>`);
       btns.push(`<button class="btn btn-xs" onclick="window.AgentHubApp.toggleDormant('${esc(a.id)}', ${b.dormant ? 'false' : 'true'})">${b.dormant ? '唤醒至主力' : '移至休眠'}</button>`);
@@ -776,6 +814,10 @@ window.AgentHubUI = (function () {
     </div>` : '';
 
     const curModel = m.currentModel || '', curEffort = m.currentEffort || '', opts = m.options || [];
+    const supportsAdvisor = Boolean(m.supportsAdvisor);
+    const curAdvisor = m.currentAdvisor || '';
+    const defaultAdvisor = m.defaultAdvisor || '';
+    const advOpts = Array.isArray(m.advisorOptions) && m.advisorOptions.length ? m.advisorOptions : opts;
     const modelOptsHtml = `<option value="">默认</option>`
       + opts.map(o => `<option value="${esc(o.id)}" ${o.id === curModel ? 'selected' : ''}>${esc(o.label || o.id)}</option>`).join('')
       + (curModel && !opts.some(o => o.id === curModel) ? `<option value="${esc(curModel)}" selected>${esc(curModel)}</option>` : '');
@@ -785,22 +827,72 @@ window.AgentHubUI = (function () {
       ? presets.map(p => `<option value="${esc(p.id)}" ${p.id === curPreset ? 'selected' : ''}>${esc(p.label)}</option>`).join('')
       : `<option value="">${q.source === 'official' ? '官方实时窗口' : '无预设'}</option>`;
 
-    const controlsHtml = (!isCore && tier !== 'uninstalled') ? `<div class="insp-controls">
-      <div><span class="field-lbl">模型 (Model)</span><select class="ctl" id="insp-model" onchange="window.AgentHubApp.onModelChange('${esc(a.id)}')">${modelOptsHtml}</select></div>
+    const shortAdvName = val => {
+      const s = String(val || '').split('/').pop();
+      return s.replace(/^MiniMax-/i, '');
+    };
+    const defaultAdvLbl = defaultAdvisor === 'off' ? '关闭' : (defaultAdvisor ? shortAdvName(defaultAdvisor) : '');
+    const advOptsHtml = supportsAdvisor
+      ? `<option value="" ${curAdvisor === '' ? 'selected' : ''}>跟随 CLI 默认${defaultAdvLbl ? ` (${esc(defaultAdvLbl)})` : ''}</option>`
+        + `<option value="off" ${curAdvisor === 'off' ? 'selected' : ''}>关闭顾问模式（单模型）</option>`
+        + advOpts.map(o => `<option value="${esc(o.id)}" ${o.id === curAdvisor ? 'selected' : ''}>${esc(o.label || o.id)}</option>`).join('')
+        + (curAdvisor && curAdvisor !== 'off' && !advOpts.some(o => o.id === curAdvisor) ? `<option value="${esc(curAdvisor)}" selected>${esc(curAdvisor)}</option>` : '')
+      : '';
+    const effectiveAdv = curAdvisor || defaultAdvisor || '';
+    const advActive = supportsAdvisor && effectiveAdv && effectiveAdv !== 'off';
+    const isDsM4Preset = supportsAdvisor
+      && curModel === 'minimax/DeepSeek-Flash'
+      && effectiveAdv === 'minimax/MiniMax-M4';
+    const advisorBannerHtml = supportsAdvisor ? `<div class="advisor-banner ${advActive ? 'active' : ''}">
+      <div class="advisor-info">
+        <span class="advisor-badge">${advActive ? '顾问模式已开启' : '单模型模式'}</span>
+        <span>${advActive
+          ? `执行：<strong>${esc((curModel || '默认').split('/').pop())}</strong>${curEffort ? ` (${esc(curEffort)})` : ''} · 规划顾问：<strong>${esc(effectiveAdv.split('/').pop())}</strong>${curAdvisor === '' ? ' <span class="muted">(CLI 默认)</span>' : ''}`
+          : '当前未启用规划顾问，全程由单个执行模型处理'
+        }</span>
+      </div>
+      <div class="advisor-actions">
+        <button type="button" class="btn btn-xs ${isDsM4Preset ? 'btn-primary' : 'btn-accent'}" onclick="window.AgentHubApp.applyAdvisorPreset('${esc(a.id)}', 'minimax/DeepSeek-Flash', 'xhigh', 'minimax/MiniMax-M4')">${isDsM4Preset ? '✓ DS 执行 + M4 规划' : 'DS 执行 + M4 规划'}</button>
+        ${advActive ? `<button type="button" class="btn btn-xs" onclick="window.AgentHubApp.applyAdvisorPreset('${esc(a.id)}', '${esc(curModel)}', '${esc(curEffort)}', 'off')">关闭顾问</button>` : ''}
+      </div>
+    </div>` : '';
+
+    const controlsHtml = (!isCore && tier !== 'uninstalled') ? `<div class="insp-controls ${supportsAdvisor ? 'has-advisor' : ''}">
+      <div><span class="field-lbl">${supportsAdvisor ? '执行模型 (Execution)' : '模型 (Model)'}</span><select class="ctl" id="insp-model" onchange="window.AgentHubApp.onModelChange('${esc(a.id)}')">${modelOptsHtml}</select></div>
       <div><span class="field-lbl">思考强度 (Effort)</span><select class="ctl" id="insp-effort" onchange="window.AgentHubApp.saveModel('${esc(a.id)}')">${buildEffortOptions(a, curModel, curEffort)}</select></div>
+      ${supportsAdvisor ? `<div><span class="field-lbl">顾问/规划模型 (Advisor)</span><select class="ctl" id="insp-advisor" onchange="window.AgentHubApp.saveModel('${esc(a.id)}')">${advOptsHtml}</select></div>` : ''}
       <div><span class="field-lbl">套餐额度预设</span><select class="ctl" id="insp-preset" ${presets.length ? '' : 'disabled'} onchange="window.AgentHubApp.saveQuotaPreset('${esc(a.id)}', this.value)">${presetOptsHtml}</select></div>
-    </div>` : (isCore ? `<div class="muted" style="font-size:12.5px">主控核心窗口，负责规划、审阅与调度活跃舰队（不参与外部 CLI 自动派单）。</div>` : '');
+    </div>${advisorBannerHtml}` : (isCore ? `<div class="muted" style="font-size:12.5px">主控核心窗口，负责规划、审阅与调度活跃舰队（不参与外部 CLI 自动派单）。</div>` : '');
 
     const qSrc = q.source || ((a.usage?.windows || []).length ? 'official' : 'none');
     const qSrcLabel = q.sourceLabel || (qSrc === 'official' ? '官方实时' : '套餐估算');
     const rem = agentQuotaPct(a);
     const qSummary = q.summary || (rem != null ? `剩余 ${Math.round(rem)}%` : '暂无额度数据');
-    const winItems = (a.usage?.windows || []).map(w => {
-      const wRem = Number(w.remainingPercent ?? (100 - (w.usedPercent ?? 0)));
-      return `<div class="win-item"><div class="win-head"><span>${esc(w.label)}</span><strong style="color:var(--text)">剩 ${Math.round(wRem)}%</strong></div><div class="mini-bar-bg"><div class="mini-bar-fg" style="width:${Math.max(0, Math.min(100, wRem))}%;background:${remBarColor(wRem)}"></div></div></div>`;
-    }).join('');
+    const officialWins = (a.usage?.windows || []);
+    const quotaWins = Array.isArray(q.windows) ? q.windows : [];
+    const winItems = officialWins.length
+      ? officialWins.map(w => {
+          const wRem = Number(w.remainingPercent ?? (100 - (w.usedPercent ?? 0)));
+          const resetSub = w.resetsAtText ? `<span class="win-detail">${esc(w.resetsAtText)}</span>` : '';
+          return `<div class="win-item"><div class="win-head"><span>${esc(w.label)}</span><strong style="color:var(--text)">剩 ${Math.round(wRem)}%</strong></div><div class="mini-bar-bg"><div class="mini-bar-fg" style="width:${Math.max(0, Math.min(100, wRem))}%;background:${remBarColor(wRem)}"></div></div>${resetSub}</div>`;
+        }).join('')
+      : quotaWins.map(w => {
+          const wRem = Number(w.remainingPercent ?? (100 - (w.usedPercent ?? 0)));
+          const detSub = w.detail ? `<span class="win-detail">${esc(w.detail)}</span>` : '';
+          return `<div class="win-item"><div class="win-head"><span>${esc(w.label)}</span><strong style="color:var(--text)">剩 ${Math.round(wRem)}%</strong></div><div class="mini-bar-bg"><div class="mini-bar-fg" style="width:${Math.max(0, Math.min(100, wRem))}%;background:${remBarColor(wRem)}"></div></div>${detSub}</div>`;
+        }).join('');
     const paceHtml = pace.etaText ? `<span class="pace-badge ${esc(pace.status || 'calm')}">${esc(pace.etaText)}</span>` : '';
-    const todayTok = a.usage?.today?.total || 0, weekTok = a.usage?.week?.total || 0, monthCredits = a.usage?.month?.credits;
+    const calBtnHtml = (!isCore && qSrc !== 'official')
+      ? `<button type="button" class="btn btn-xs" onclick="window.AgentHubApp.openCalibrateModal('${esc(a.id)}')">${q.calibrated ? '更新校准' : '校准余量'}</button>`
+      : '';
+    const todayTok = a.usage?.today?.total || 0, weekTok = a.usage?.week?.total || 0;
+    const todayCredits = Number(a.usage?.today?.credits || 0);
+    const weekCredits = Number(a.usage?.week?.credits || 0);
+    const monthCredits = Number((a.usage?.calendarMonth || a.usage?.month || {}).credits || 0);
+    const creditLine = (todayCredits > 0 || weekCredits > 0 || monthCredits > 0)
+      ? ` · 今日 ${todayCredits.toFixed(1)} / 7天 ${weekCredits.toFixed(1)} / 本月 ${monthCredits.toFixed(1)} 积分`
+      : '';
+    const basisHtml = q.basisNote ? `<div class="quota-basis">${esc(q.basisNote)}</div>` : '';
 
     const curRole = String(b.role_hint || '').trim();
     const curSysPrompt = String(b.system_prompt || '');
@@ -822,7 +914,7 @@ window.AgentHubUI = (function () {
       </div>
       <div class="role-chip-row">${chipsHtml}</div>
       <div class="persona-role-row">
-        <input type="text" class="ctl" id="member-role-input" value="${esc(curRole)}" placeholder="自定义角色名称（如：投研交叉复核官 / 架构审查）" oninput="window.AgentHubApp.markMemberPersonaDirty()" />
+        <input type="text" class="ctl" id="member-role-input" value="${esc(curRole)}" placeholder="自定义角色名称（如：安全审查官 / 架构复核）" oninput="window.AgentHubApp.markMemberPersonaDirty()" />
         <button type="button" class="btn btn-xs" onclick="window.AgentHubApp.applySelectedRoleTemplate()">套用该角色模板</button>
       </div>
       ${showPreview
@@ -856,17 +948,21 @@ window.AgentHubUI = (function () {
         <div class="quota-card">
           <div class="quota-top">
             <div class="quota-title"><span>统一额度视图</span><span class="src-badge ${esc(qSrc)}">${esc(qSrcLabel)}</span>${paceHtml}</div>
-            <span style="font-size:12px;font-weight:650;color:${rem != null ? remBarColor(rem) : 'var(--muted)'};font-variant-numeric:tabular-nums">
-              ${rem != null ? `剩 ${rem.toFixed(rem % 1 === 0 ? 0 : 1)}%` : '未计算'}
-              <span class="muted" style="font-weight:400;margin-left:6px">${esc(qSummary)}</span>
-            </span>
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <span style="font-size:12px;font-weight:650;color:${rem != null ? remBarColor(rem) : 'var(--muted)'};font-variant-numeric:tabular-nums">
+                ${rem != null ? `剩 ${rem.toFixed(rem % 1 === 0 ? 0 : 1)}%` : '未计算'}
+                <span class="muted" style="font-weight:400;margin-left:6px">${esc(qSummary)}</span>
+              </span>
+              ${calBtnHtml}
+            </div>
           </div>
           <div class="bar-bg"><div class="bar-fg" style="width:${rem != null ? Math.max(0, Math.min(100, rem)) : 0}%;background:${remBarColor(rem)}"></div></div>
           ${winItems ? `<div class="win-grid">${winItems}</div>` : ''}
           <div class="stats-line">
-            <span>今日 ${fmtTok(todayTok)} tok · 7天 ${fmtTok(weekTok)} tok${monthCredits > 0 ? ` · 本月 ${Number(monthCredits).toLocaleString()} 积分` : ''}</span>
+            <span>今日 ${fmtTok(todayTok)} tok · 7天 ${fmtTok(weekTok)} tok${creditLine}</span>
             <span title="${esc(cost.disclaimer || '基于公开模型单价估算，非厂商官方账单')}">估算成本：今日 ${fmtUSD(cost.todayUSD)} · 7天 ${fmtUSD(cost.weekUSD)} (est)</span>
           </div>
+          ${basisHtml}
         </div>
         ${personaHtml}
       </div>
@@ -876,12 +972,75 @@ window.AgentHubUI = (function () {
   function populateLauncherAgents(state, preselectAgent) {
     const sel = document.getElementById('lc-agent');
     if (!sel) return;
-    const agents = (state.overview?.agents || []).filter(a => agentTier(a) !== 'core');
-    sel.innerHTML = `<option value="">自动路由 (Auto)</option>` + agents.map(a => {
+    const allAgents = state.overview?.agents || [];
+    const agents = allAgents.filter(a => agentTier(a) !== 'core');
+    const prioNames = allAgents
+      .filter(a => a.priorityDispatch && !a.priorityBypassReason)
+      .sort((x, y) => (Number(x.priorityOrder || 999) - Number(y.priorityOrder || 999)))
+      .map(a => a.shortName || a.name);
+    const autoLbl = prioNames.length
+      ? `自动路由 (Auto · 强制优先: ${prioNames.join(' → ')})`
+      : '自动路由 (Auto)';
+    sel.innerHTML = `<option value="">${esc(autoLbl)}</option>` + agents.map(a => {
       const t = agentTier(a);
-      const tag = t === 'uninstalled' ? ' (未安装)' : (t === 'dormant' ? ' (休眠)' : (a.budget?.cooldown_active ? ' (冷却)' : ''));
-      return `<option value="${esc(a.id)}" ${a.id === preselectAgent ? 'selected' : ''}>${esc(a.name)}${tag}</option>`;
+      const tags = [];
+      if (a.priorityDispatch) tags.push(a.priorityBypassReason ? `★暂避` : `★#${a.priorityOrder || 1}`);
+      if (t === 'uninstalled') tags.push('未安装');
+      else if (t === 'dormant') tags.push('休眠');
+      else if (a.budget?.cooldown_active) tags.push('冷却');
+      const suffix = tags.length ? ` (${tags.join(' · ')})` : '';
+      return `<option value="${esc(a.id)}" ${a.id === preselectAgent ? 'selected' : ''}>${esc(a.name)}${suffix}</option>`;
     }).join('');
+  }
+
+  function renderProjectDropdown(state, filterText) {
+    const menu = document.getElementById('lc-cwd-menu');
+    if (!menu) return;
+    const q = String(filterText || '').trim().toLowerCase();
+    const list = Array.isArray(state.projects) ? state.projects : [];
+    const filtered = q
+      ? list.filter(p => (p.name || '').toLowerCase().includes(q) || (p.path || '').toLowerCase().includes(q) || (p.shortPath || '').toLowerCase().includes(q))
+      : list;
+    if (!filtered.length) {
+      menu.innerHTML = `<div class="dir-empty">${list.length ? '未匹配到项目目录，可直接输入路径或点「选择文件夹…」' : '暂未发现本地项目目录，可点击「选择文件夹…」手动选取'}</div>`;
+      return;
+    }
+    const curVal = (document.getElementById('lc-cwd')?.value || '').trim().replace(/\/+$/, '');
+    menu.innerHTML = filtered.map(p => {
+      const sel = curVal && curVal === String(p.path || '').replace(/\/+$/, '');
+      const badges = [];
+      if (p.pinned) badges.push('<span class="dir-badge pin">收藏</span>');
+      if (p.activeInAntigravity || (p.sources || []).includes('antigravity')) badges.push('<span class="dir-badge agy">AGY</span>');
+      if ((p.sources || []).includes('history') && !p.pinned) badges.push('<span class="dir-badge">历史</span>');
+      if (p.isGit) badges.push('<span class="dir-badge git">Git</span>');
+      return `<div class="dir-item ${sel ? 'selected' : ''}" onmousedown="event.preventDefault();window.AgentHubApp.pickProjectDir(this.dataset.path)" data-path="${esc(p.path)}">
+        <div class="dir-item-main">
+          <div class="dir-item-top">
+            <span class="dir-item-name">${esc(p.name)}</span>
+            ${badges.join('')}
+          </div>
+          <div class="dir-item-path" title="${esc(p.path)}">${esc(p.shortPath || p.path)}</div>
+        </div>
+        <button type="button" class="dir-pin-btn ${p.pinned ? 'active' : ''}" title="${p.pinned ? '取消收藏' : '收藏到顶部'}"
+          onmousedown="event.preventDefault();event.stopPropagation();window.AgentHubApp.toggleProjectPin(this.dataset.path, ${p.pinned ? 'false' : 'true'})" data-path="${esc(p.path)}">${p.pinned ? '★' : '☆'}</button>
+      </div>`;
+    }).join('');
+  }
+
+  function formatModelDisplay(m) {
+    if (!m) return '';
+    const curM = String(m.currentModel || '').trim();
+    const curEff = String(m.currentEffort || '').trim();
+    const base = curM ? curM.split('/').pop() : '';
+    const main = curEff && curEff !== 'default' ? `${base}$${curEff}` : base;
+    if (m.supportsAdvisor) {
+      const adv = String(m.currentAdvisor || m.defaultAdvisor || '').trim();
+      if (adv && adv !== 'off') {
+        const advShort = adv.split('/').pop().replace(/^MiniMax-/i, '');
+        return `${main} + 顾问 ${advShort}`;
+      }
+    }
+    return String(m.currentSpec || main || '');
   }
 
   return {
@@ -889,6 +1048,7 @@ window.AgentHubUI = (function () {
     esc,
     fmtDuration,
     getAgent,
+    formatModelDisplay,
     buildEffortOptions,
     renderRunSwitcher,
     renderSidebar,
@@ -896,6 +1056,7 @@ window.AgentHubUI = (function () {
     renderOverviewTab,
     renderBoardTab,
     renderMembersTab,
-    populateLauncherAgents
+    populateLauncherAgents,
+    renderProjectDropdown
   };
 })();

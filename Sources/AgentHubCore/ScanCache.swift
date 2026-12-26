@@ -123,6 +123,15 @@ struct CachedCodexScan: Codable, Sendable {
     let rateLimitDate: Double?
 }
 
+struct StoredCodeBuddyCredit: Codable, Sendable {
+    let tsBracket: String
+    let pid: String
+    let rid: String
+    let creditStr: String
+    let credit: Double
+    let fallbackDate: Double
+}
+
 struct CachedClaudeScan: Codable, Sendable {
     struct Usage: Codable, Sendable {
         let key: String?
@@ -167,10 +176,16 @@ final class ScanCache: @unchecked Sendable {
         let scan: CachedClaudeScan?
     }
 
+    private struct CodeBuddyLogEntry: Codable {
+        let stamp: FileStamp
+        let entries: [StoredCodeBuddyCredit]
+    }
+
     private struct Store: Codable {
         var version: Int = 1
         var antigravity: [String: EventsEntry] = [:]
         var workbuddy: [String: EventsEntry] = [:]
+        var codebuddyLogs: [String: CodeBuddyLogEntry] = [:]
         var codex: [String: CodexEntry] = [:]
         var claude: [String: ClaudeEntry] = [:]
 
@@ -181,6 +196,7 @@ final class ScanCache: @unchecked Sendable {
             version = try container.decodeIfPresent(Int.self, forKey: .version) ?? 1
             antigravity = try container.decodeIfPresent([String: EventsEntry].self, forKey: .antigravity) ?? [:]
             workbuddy = try container.decodeIfPresent([String: EventsEntry].self, forKey: .workbuddy) ?? [:]
+            codebuddyLogs = try container.decodeIfPresent([String: CodeBuddyLogEntry].self, forKey: .codebuddyLogs) ?? [:]
             codex = try container.decodeIfPresent([String: CodexEntry].self, forKey: .codex) ?? [:]
             claude = try container.decodeIfPresent([String: ClaudeEntry].self, forKey: .claude) ?? [:]
         }
@@ -269,6 +285,38 @@ final class ScanCache: @unchecked Sendable {
         let before = store.workbuddy.count
         store.workbuddy = store.workbuddy.filter { !$0.key.hasPrefix(prefix) || livePaths.contains($0.key) }
         if store.workbuddy.count != before { dirty = true }
+        lock.unlock()
+    }
+
+    // MARK: - CodeBuddy CLI Credit Logs
+
+    func codeBuddyCredits(for url: URL, loader: (URL, FileStamp) throws -> [StoredCodeBuddyCredit]) -> [StoredCodeBuddyCredit] {
+        guard let stamp = FileStamp.of(url.path) else { return [] }
+        lock.lock()
+        ensureLoadedLocked()
+        if let entry = store.codebuddyLogs[url.path], entry.stamp == stamp {
+            let entries = entry.entries
+            lock.unlock()
+            return entries
+        }
+        lock.unlock()
+
+        let entries = (try? loader(url, stamp)) ?? []
+        lock.lock()
+        ensureLoadedLocked()
+        store.codebuddyLogs[url.path] = CodeBuddyLogEntry(stamp: stamp, entries: entries)
+        dirty = true
+        lock.unlock()
+        return entries
+    }
+
+    func pruneCodeBuddyLogs(under root: String, keeping livePaths: Set<String>) {
+        let prefix = root.hasSuffix("/") ? root : root + "/"
+        lock.lock()
+        ensureLoadedLocked()
+        let before = store.codebuddyLogs.count
+        store.codebuddyLogs = store.codebuddyLogs.filter { !$0.key.hasPrefix(prefix) || livePaths.contains($0.key) }
+        if store.codebuddyLogs.count != before { dirty = true }
         lock.unlock()
     }
 

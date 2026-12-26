@@ -165,39 +165,109 @@ def zcode():
     return events
 
 
-# ---- WorkBuddy: transcripts for tokens, a per-session ledger for credits ---------------------------
+# ---- WorkBuddy: desktop + CodeBuddy CLI transcripts & credits -------------------------------------
+
+def uuidv7_ts(raw):
+    text = str(raw or '').strip().lower().replace('-', '')
+    if len(text) != 32 or text[12] != '7':
+        return None
+    if any(ch not in '0123456789abcdef' for ch in text):
+        return None
+    ms = int(text[:12], 16)
+    if 1577836800000 <= ms < 4102444800000:
+        return ms / 1000.0
+    return None
+
+
+def _value_after(prefix, text, stops):
+    idx = text.find(prefix)
+    if idx < 0:
+        return None
+    start = idx + len(prefix)
+    end = len(text)
+    for pos in range(start, len(text)):
+        if text[pos] in stops:
+            end = pos
+            break
+    val = text[start:end].strip()
+    return val or None
+
 
 def workbuddy():
     events = []
-    for path in glob.glob(HOME + '/.workbuddy/projects/**/*.jsonl', recursive=True):
+    for root in (HOME + '/.workbuddy/projects', HOME + '/.codebuddy/projects'):
+        for path in glob.glob(root + '/**/*.jsonl', recursive=True):
+            with open(path, 'rb') as handle:
+                for line in handle:
+                    if b'"usage"' not in line:
+                        continue
+                    try:
+                        line_object = json.loads(line)
+                    except ValueError:
+                        continue
+                    usage = (line_object.get('message') or {}).get('usage')
+                    if not isinstance(usage, dict):
+                        continue
+                    # input_tokens is the whole prompt, cached part included (total_tokens = input + output).
+                    sent, read, out = usage.get('input_tokens', 0), usage.get('cache_read_input_tokens', 0), usage.get('output_tokens', 0)
+                    if sent + out <= 0:
+                        continue
+                    stamp = line_object.get('timestamp') or 0
+                    events.append(event(stamp / 1000 if stamp > 1e10 else stamp, input=sent - read, cached=read, output=out))
+    db_rids = set()
+    db_path = HOME + '/.workbuddy/workbuddy.db'
+    if os.path.exists(db_path):
+        db = readonly(db_path)
+        for updated, raw in db.execute("select s.updated_at, u.credit_json from session_usage u join sessions s on s.id = u.session_id "
+                                       "where u.credit_json is not null"):
+            try:
+                ledger = json.loads(raw)
+            except (TypeError, ValueError):
+                continue
+            if not isinstance(ledger, dict):
+                continue
+            fallback_ts = iso(updated)
+            for key, val in ledger.items():
+                rid = str(key).strip().lower()
+                db_rids.add(rid)
+                if isinstance(val, (int, float)) and not isinstance(val, bool) and val > 0:
+                    events.append(event(uuidv7_ts(rid) or fallback_ts, credits=float(val)))
+        db.close()
+
+    seen_log_keys = set()
+    stops = set(', \t\r\n')
+    for path in glob.glob(HOME + '/.codebuddy/logs/**/*.log', recursive=True):
+        fallback_ts = os.path.getmtime(path)
         with open(path, 'rb') as handle:
-            for line in handle:
-                if b'"usage"' not in line:
+            for raw_line in handle:
+                if b'[SessionManager][credit]' not in raw_line or b'source=response_done' not in raw_line:
                     continue
                 try:
-                    line_object = json.loads(line)
+                    text = raw_line.decode('utf-8')
+                except UnicodeDecodeError:
+                    continue
+                open_i = text.find('[')
+                close_i = text.find(']', open_i + 1) if open_i >= 0 else -1
+                ts_bracket = text[open_i + 1:close_i].strip() if open_i >= 0 and close_i > open_i else ''
+                pid = _value_after('[pid=', text, {']'}) or ''
+                rid_raw = _value_after('rootRequestId=', text, stops)
+                credit_str = _value_after('credit=', text, stops)
+                if not rid_raw or not credit_str:
+                    continue
+                rid = rid_raw.lower()
+                if rid in db_rids:
+                    continue
+                try:
+                    credit = float(credit_str)
                 except ValueError:
                     continue
-                usage = (line_object.get('message') or {}).get('usage')
-                if not isinstance(usage, dict):
+                if credit <= 0:
                     continue
-                # input_tokens is the whole prompt, cached part included (total_tokens = input + output).
-                sent, read, out = usage.get('input_tokens', 0), usage.get('cache_read_input_tokens', 0), usage.get('output_tokens', 0)
-                if sent + out <= 0:
+                dedup_key = (ts_bracket, pid, rid, credit_str)
+                if dedup_key in seen_log_keys:
                     continue
-                stamp = line_object.get('timestamp') or 0
-                events.append(event(stamp / 1000 if stamp > 1e10 else stamp, input=sent - read, cached=read, output=out))
-    db = readonly(HOME + '/.workbuddy/workbuddy.db')
-    for updated, raw in db.execute("select s.updated_at, u.credit_json from session_usage u join sessions s on s.id = u.session_id "
-                                   "where u.credit_json is not null"):
-        try:
-            ledger = json.loads(raw)
-        except (TypeError, ValueError):
-            continue
-        if isinstance(ledger, dict):
-            credits = sum(v for v in ledger.values() if isinstance(v, (int, float)))
-            if credits > 0:
-                events.append(event(iso(updated), credits=credits))
+                seen_log_keys.add(dedup_key)
+                events.append(event(uuidv7_ts(rid) or fallback_ts, credits=credit))
     return events
 
 
@@ -362,10 +432,10 @@ def main():
         return {name: dict((k, sum(t[k] for t in parts)) for k in KEYS)
                 for name, parts in ((name, [totals(events, now)[name] for events in events_list]) for _, name in PERIODS)}
 
-    # ZCode and Antigravity are often in use while this runs. Their reference is taken before the
-    # app's read and again after it, and either is accepted, so a call that lands in between is not
-    # mistaken for a difference.
-    before = {'zcode': merged([zcode()]), 'antigravity': merged([antigravity()])}
+    # ZCode, Antigravity, and WorkBuddy/CodeBuddy are often in use while this runs. Their reference
+    # is taken before the app's read and again after it, and either is accepted, so a call that
+    # lands in between is not mistaken for a difference.
+    before = {'zcode': merged([zcode()]), 'antigravity': merged([antigravity()]), 'workbuddy': merged([workbuddy()])}
 
     print('running %s --selfcheck' % binary)
     text = subprocess.run([binary, '--selfcheck'], capture_output=True, text=True, check=False).stdout
@@ -375,10 +445,10 @@ def main():
         print('the app printed nothing usable:\n' + text)
         return 2
 
-    expected = {'qoder': merged([qoder()]), 'minimax': merged([minimax()]), 'workbuddy': merged([workbuddy()])}
+    expected = {'qoder': merged([qoder()]), 'minimax': merged([minimax()])}
     codex_events, quota, running, threads = codex()
     expected['codex'] = merged([codex_events])
-    after = {'zcode': merged([zcode()]), 'antigravity': merged([antigravity()])}
+    after = {'zcode': merged([zcode()]), 'antigravity': merged([antigravity()]), 'workbuddy': merged([workbuddy()])}
 
     failures = 0
     for agent in ('qoder', 'workbuddy', 'zcode', 'minimax', 'antigravity', 'codex'):

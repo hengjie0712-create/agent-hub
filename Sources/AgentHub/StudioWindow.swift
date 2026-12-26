@@ -2,22 +2,94 @@ import AppKit
 import Foundation
 import WebKit
 
-/// Keeps the local Python `hub` HTTP server (127.0.0.1:17890) alive for the popover & Studio window.
+/// Keeps the local Python `hub` HTTP server (127.0.0.1:17890) alive with version checks,
+/// port conflict fallback, log redirection, and auto-restart self-healing.
 @MainActor
 final class DaemonManager {
     nonisolated static let port = 17890
     nonisolated static let baseURL = URL(string: "http://127.0.0.1:\(port)")!
-    private static let healthURL = URL(string: "http://127.0.0.1:\(port)/api/health")!
+
+    private(set) var activePort: Int = port
+    private(set) var activeBaseURL: URL = baseURL
+    var onBaseURLChanged: ((URL) -> Void)?
 
     private var ownedProcess: Process?
     private var starting = false
+    private var lastAutoRestartAt: Date = .distantPast
+    private var stderrLogHandle: FileHandle?
+
+    private struct HealthDTO: Decodable {
+        let ok: Bool?
+        let service: String?
+        let version: String?
+        let pid: Int?
+        let port: Int?
+    }
+
+    private func expectedVersion() -> String? {
+        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
+        return Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String
+    }
+
+    private func authToken() -> String? {
+        let envDir = ProcessInfo.processInfo.environment["AGENTHUB_DATA_DIR"]
+        let baseDir: URL
+        if let envDir, !envDir.isEmpty {
+            baseDir = URL(fileURLWithPath: (envDir as NSString).expandingTildeInPath)
+        } else {
+            baseDir = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".agenthub")
+        }
+        let tokenURL = baseDir.appendingPathComponent("auth.token")
+        guard let raw = try? String(contentsOf: tokenURL, encoding: .utf8) else { return nil }
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        return trimmed.isEmpty ? nil : trimmed
+    }
+
+    func ensureAliveIfDisconnected() async -> Bool {
+        let now = Date()
+        guard now.timeIntervalSince(lastAutoRestartAt) >= 15.0 else { return false }
+        lastAutoRestartAt = now
+        return await ensureRunning()
+    }
 
     func ensureRunning() async -> Bool {
-        if await isHealthy() { return true }
+        let probe = await probeHealth(at: activeBaseURL)
+        if let health = probe.health, health.ok == true {
+            let isHub = (health.service == nil || health.service == "agent-hub")
+            if isHub {
+                if let wantVer = expectedVersion(), let gotVer = health.version, !gotVer.isEmpty, gotVer != wantVer {
+                    NSLog("[AgentHub] daemon version mismatch (running %@, expected %@), restarting...", gotVer, wantVer)
+                    await requestShutdown(at: activeBaseURL)
+                    for _ in 0..<15 {
+                        try? await Task.sleep(nanoseconds: 200_000_000)
+                        if await probeHealth(at: activeBaseURL).statusCode == nil { break }
+                    }
+                } else {
+                    return true
+                }
+            } else {
+                // Another non-AgentHub process occupies this port; find a free port.
+                if let freePort = findFreePort(from: Self.port + 1, through: Self.port + 20) {
+                    activePort = freePort
+                    activeBaseURL = URL(string: "http://127.0.0.1:\(freePort)")!
+                    onBaseURLChanged?(activeBaseURL)
+                    NSLog("[AgentHub] port %d occupied by foreign service, falling back to %d", Self.port, freePort)
+                }
+            }
+        } else if probe.statusCode != nil {
+            // Foreign server answered non-200 on default port -> fallback
+            if let freePort = findFreePort(from: Self.port + 1, through: Self.port + 20) {
+                activePort = freePort
+                activeBaseURL = URL(string: "http://127.0.0.1:\(freePort)")!
+                onBaseURLChanged?(activeBaseURL)
+                NSLog("[AgentHub] port %d occupied (HTTP %d), falling back to %d", Self.port, probe.statusCode ?? 0, freePort)
+            }
+        }
+
         guard !starting else {
             for _ in 0..<20 {
                 try? await Task.sleep(nanoseconds: 200_000_000)
-                if await isHealthy() { return true }
+                if await probeHealth(at: activeBaseURL).health?.ok == true { return true }
             }
             return false
         }
@@ -31,7 +103,7 @@ final class DaemonManager {
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: python)
-        proc.arguments = ["-m", "hub", "serve", "--host", "127.0.0.1", "--port", String(Self.port)]
+        proc.arguments = ["-m", "hub", "serve", "--host", "127.0.0.1", "--port", String(activePort)]
 
         var env = ProcessInfo.processInfo.environment
         let prevPP = env["PYTHONPATH"] ?? ""
@@ -39,39 +111,113 @@ final class DaemonManager {
         if let exe = Bundle.main.executablePath {
             env["AGENTHUB_BIN"] = exe
         }
+        env["AGENTHUB_DISABLE_OSASCRIPT"] = "1"
+        env["AGENTHUB_ALLOW_PORT_FALLBACK"] = "0"
         proc.environment = env
         proc.standardInput = FileHandle.nullDevice
-        proc.standardOutput = FileHandle.nullDevice
-        proc.standardError = FileHandle.nullDevice
+        let logHandle = openDaemonStderrLog()
+        proc.standardOutput = logHandle ?? FileHandle.nullDevice
+        proc.standardError = logHandle ?? FileHandle.nullDevice
+        stderrLogHandle = logHandle
 
         do {
             try proc.run()
             ownedProcess = proc
-            NSLog("[AgentHub] started hub daemon (pid %d) from %@", proc.processIdentifier, hubParent)
+            NSLog("[AgentHub] started hub daemon (pid %d) on port %d from %@", proc.processIdentifier, activePort, hubParent)
         } catch {
             NSLog("[AgentHub] failed to launch hub daemon: %@", error.localizedDescription)
             return false
         }
 
-        for _ in 0..<25 {
+        for _ in 0..<30 {
             try? await Task.sleep(nanoseconds: 160_000_000)
-            if await isHealthy() { return true }
+            if await probeHealth(at: activeBaseURL).health?.ok == true { return true }
         }
         return false
     }
 
     func shutdown() {
-        guard let proc = ownedProcess, proc.isRunning else { return }
-        proc.terminate()
-        ownedProcess = nil
+        if let proc = ownedProcess, proc.isRunning {
+            proc.terminate()
+            ownedProcess = nil
+        }
+        try? stderrLogHandle?.close()
+        stderrLogHandle = nil
     }
 
-    private func isHealthy() async -> Bool {
-        var req = URLRequest(url: Self.healthURL)
+    private func openDaemonStderrLog() -> FileHandle? {
+        let fm = FileManager.default
+        let logDir = fm.homeDirectoryForCurrentUser.appendingPathComponent("Library/Logs/AgentHub", isDirectory: true)
+        try? fm.createDirectory(at: logDir, withIntermediateDirectories: true)
+        let logURL = logDir.appendingPathComponent("daemon-stderr.log")
+        if let attrs = try? fm.attributesOfItem(atPath: logURL.path),
+           let size = attrs[.size] as? NSNumber, size.int64Value > 5 * 1024 * 1024 {
+            try? Data().write(to: logURL)
+        }
+        if !fm.fileExists(atPath: logURL.path) {
+            fm.createFile(atPath: logURL.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        }
+        guard let fh = try? FileHandle(forWritingTo: logURL) else { return nil }
+        _ = try? fh.seekToEnd()
+        return fh
+    }
+
+    private func requestShutdown(at base: URL) async {
+        var req = URLRequest(url: base.appendingPathComponent("api/daemon/shutdown"))
+        req.httpMethod = "POST"
+        req.timeoutInterval = 2.0
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        if let tok = authToken() {
+            req.setValue(tok, forHTTPHeaderField: "X-AgentHub-Token")
+        }
+        req.httpBody = Data("{}".utf8)
+        _ = try? await URLSession.shared.data(for: req)
+    }
+
+    private func findFreePort(from start: Int, through end: Int) -> Int? {
+        for p in start...end {
+            var addr = sockaddr_in()
+            addr.sin_family = sa_family_t(AF_INET)
+            addr.sin_port = in_port_t(p).bigEndian
+            addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+            let sock = Darwin.socket(AF_INET, SOCK_STREAM, 0)
+            if sock < 0 { continue }
+            defer { Darwin.close(sock) }
+            let bound = withUnsafePointer(to: &addr) {
+                $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
+                    Darwin.bind(sock, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+                }
+            }
+            if bound == 0 { return p }
+        }
+        return nil
+    }
+
+    private func probeHealth(at base: URL) async -> (health: HealthDTO?, statusCode: Int?) {
+        var req = URLRequest(url: base.appendingPathComponent("api/health"))
         req.timeoutInterval = 1.0
         do {
-            let (_, resp) = try await URLSession.shared.data(for: req)
-            return (resp as? HTTPURLResponse)?.statusCode == 200
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            let code = (resp as? HTTPURLResponse)?.statusCode
+            if code == 200, let dto = try? JSONDecoder().decode(HealthDTO.self, from: data) {
+                return (dto, code)
+            }
+            return (nil, code)
+        } catch {
+            return (nil, nil)
+        }
+    }
+
+    private func hasCommandLineTools() -> Bool {
+        let proc = Process()
+        proc.executableURL = URL(fileURLWithPath: "/usr/bin/xcode-select")
+        proc.arguments = ["-p"]
+        proc.standardOutput = FileHandle.nullDevice
+        proc.standardError = FileHandle.nullDevice
+        do {
+            try proc.run()
+            proc.waitUntilExit()
+            return proc.terminationStatus == 0
         } catch {
             return false
         }
@@ -81,11 +227,17 @@ final class DaemonManager {
         let fm = FileManager.default
         let home = fm.homeDirectoryForCurrentUser.path
 
+        // 1. Bundled standalone Python inside .app/Contents/Resources/python/bin/python3
+        if let res = Bundle.main.resourcePath {
+            let bundled = "\(res)/python/bin/python3"
+            if fm.isExecutableFile(atPath: bundled) { return bundled }
+        }
+
         if let override = ProcessInfo.processInfo.environment["AGENTHUB_PYTHON"], fm.isExecutableFile(atPath: override) {
             return override
         }
 
-        // Dynamic uv-managed Python lookup (newest Python 3.x first).
+        // 2. Dynamic uv-managed Python lookup (newest Python 3.x first).
         let uvDir = URL(fileURLWithPath: "\(home)/.local/share/uv/python")
         if let items = try? fm.contentsOfDirectory(atPath: uvDir.path) {
             for name in items.sorted(by: >) where name.hasPrefix("cpython-3.") {
@@ -99,9 +251,12 @@ final class DaemonManager {
             }
         }
 
-        // Check Homebrew, local, and system paths.
-        for sys in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3", "/usr/bin/python3"] {
+        // 3. Homebrew / local Python, then /usr/bin/python3 only when CLT is installed (avoids popup stub).
+        for sys in ["/opt/homebrew/bin/python3", "/usr/local/bin/python3"] {
             if fm.isExecutableFile(atPath: sys) { return sys }
+        }
+        if fm.isExecutableFile(atPath: "/usr/bin/python3") && hasCommandLineTools() {
+            return "/usr/bin/python3"
         }
         return nil
     }
@@ -214,7 +369,50 @@ final class StudioWindowController: NSObject, NSWindowDelegate, WKScriptMessageH
                 self.hide()
             } else if action == "theme", let mode = dict["value"] as? String {
                 self.applyTheme(mode)
+            } else if action == "pickDirectory" {
+                let target = (dict["target"] as? String) ?? "lc-cwd"
+                let initialPath = dict["initialPath"] as? String
+                self.pickDirectory(target: target, initialPath: initialPath)
             }
+        }
+    }
+
+    private func pickDirectory(target: String, initialPath: String?) {
+        let panel = NSOpenPanel()
+        panel.canChooseFiles = false
+        panel.canChooseDirectories = true
+        panel.allowsMultipleSelection = false
+        panel.canCreateDirectories = true
+        panel.prompt = "选择项目目录"
+        panel.message = "选择要派发给 Agent 的本地项目目录"
+
+        if let raw = initialPath?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty {
+            let expanded = (raw as NSString).expandingTildeInPath
+            var isDir: ObjCBool = false
+            if FileManager.default.fileExists(atPath: expanded, isDirectory: &isDir), isDir.boolValue {
+                panel.directoryURL = URL(fileURLWithPath: expanded, isDirectory: true)
+            }
+        }
+
+        let handleChoice: (NSApplication.ModalResponse) -> Void = { [weak self] response in
+            guard response == .OK, let url = panel.url else { return }
+            Task { @MainActor in
+                guard let self, let webView = self.webView else { return }
+                let enc = JSONEncoder()
+                guard let pathData = try? enc.encode(url.path),
+                      let targetData = try? enc.encode(target),
+                      let pathJSON = String(data: pathData, encoding: .utf8),
+                      let targetJSON = String(data: targetData, encoding: .utf8) else { return }
+                let js = "window.AgentHubApp && window.AgentHubApp.onNativeDirectoryPicked(\(pathJSON), \(targetJSON));"
+                webView.evaluateJavaScript(js, completionHandler: nil)
+            }
+        }
+
+        if let window {
+            panel.beginSheetModal(for: window, completionHandler: handleChoice)
+        } else {
+            let resp = panel.runModal()
+            handleChoice(resp)
         }
     }
 
@@ -296,7 +494,7 @@ final class StudioWindowController: NSObject, NSWindowDelegate, WKScriptMessageH
             let ok = await daemon.ensureRunning()
             if ok {
                 hasLoadedOnce = true
-                webView.load(URLRequest(url: DaemonManager.baseURL))
+                webView.load(URLRequest(url: daemon.activeBaseURL))
             } else {
                 webView.loadHTMLString(
                     """
@@ -307,7 +505,7 @@ final class StudioWindowController: NSObject, NSWindowDelegate, WKScriptMessageH
                       body{font-family:-apple-system,sans-serif;display:flex;align-items:center;justify-content:center;height:100vh;margin:0;color:var(--err);background:var(--bg);padding:24px;text-align:center;}
                       p{color:var(--fg)}
                     </style>
-                    </head><body><div><h3>无法启动本地总控服务</h3><p>请确认 Python 3 可用，且 127.0.0.1:\(DaemonManager.port) 未被其他程序占用。</p></div></body></html>
+                    </head><body><div><h3>无法启动本地总控服务</h3><p>请确认 Python 3 可用，且 127.0.0.1:\(daemon.activePort) 未被其他程序占用。</p></div></body></html>
                     """,
                     baseURL: nil
                 )

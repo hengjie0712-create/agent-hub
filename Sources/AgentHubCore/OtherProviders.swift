@@ -2,9 +2,10 @@ import Foundation
 
 /// WorkBuddy (bundle `com.tencent.workbuddy.mac`).
 ///
-/// Sessions are in `~/.workbuddy/workbuddy.db`; `workbuddy://chat/<id>` reopens one of them. Each
-/// session's transcript under `~/.workbuddy/projects` records every model call with its token
-/// usage, and `session_usage.credit_json` holds the credits a session consumed.
+/// Sessions are in `~/.workbuddy/workbuddy.db`; `workbuddy://chat/<id>` reopens one of them. Token
+/// transcripts live under both `~/.workbuddy/projects` (desktop) and `~/.codebuddy/projects` (CLI).
+/// Desktop credits are in `session_usage.credit_json` (keyed by UUIDv7 request IDs), and CLI
+/// credits are parsed read-only from `~/.codebuddy/logs/**/*.log`.
 public struct WorkBuddyProvider: AgentProvider {
     public let descriptor = AgentDescriptor(id: .workbuddy, name: "WorkBuddy", bundleID: "com.tencent.workbuddy.mac")
 
@@ -16,8 +17,12 @@ public struct WorkBuddyProvider: AgentProvider {
 
     private var database: URL { home.appendingPathComponent(".workbuddy/workbuddy.db") }
     private var transcripts: URL { home.appendingPathComponent(".workbuddy/projects", isDirectory: true) }
+    private var cliTranscripts: URL { home.appendingPathComponent(".codebuddy/projects", isDirectory: true) }
+    private var cliLogs: URL { home.appendingPathComponent(".codebuddy/logs", isDirectory: true) }
 
     private static let usageMarker = Array(#""usage""#.utf8)
+    private static let creditLogMarker = Array("[SessionManager][credit]".utf8)
+    private static let responseDoneMarker = Array("source=response_done".utf8)
 
     public func loadSessions(limit: Int) throws -> [AgentSession] {
         let reader = try SQLiteReader.open(database.path)
@@ -44,20 +49,22 @@ public struct WorkBuddyProvider: AgentProvider {
 
     public func loadUsage() throws -> UsageReport {
         var events: [UsageEvent] = []
-        var livePaths = Set<String>()
 
-        // Tokens: every model response in a transcript carries the usage of that call. WorkBuddy's
-        // `input_tokens` is the whole prompt, cached part included (`total_tokens` = input + output).
-        if let enumerator = FileManager.default.enumerator(at: transcripts, includingPropertiesForKeys: nil) {
-            for case let url as URL in enumerator where url.pathExtension == "jsonl" {
-                livePaths.insert(url.path)
-                events += ScanCache.shared.workBuddyEvents(for: url, loader: Self.readTranscript)
+        // Tokens: scan BOTH desktop (~/.workbuddy/projects) and CodeBuddy CLI (~/.codebuddy/projects).
+        // WorkBuddy's `input_tokens` is the whole prompt, cached part included (`total_tokens` = input + output).
+        for root in [transcripts, cliTranscripts] {
+            var livePaths = Set<String>()
+            if let enumerator = FileManager.default.enumerator(at: root, includingPropertiesForKeys: nil) {
+                for case let url as URL in enumerator where url.pathExtension == "jsonl" {
+                    livePaths.insert(url.path)
+                    events += ScanCache.shared.workBuddyEvents(for: url, loader: Self.readTranscript)
+                }
             }
+            ScanCache.shared.pruneWorkBuddy(under: root.path, keeping: livePaths)
         }
-        ScanCache.shared.pruneWorkBuddy(under: transcripts.path, keeping: livePaths)
-        ScanCache.shared.flushIfDirty()
 
-        // Credits: a per-session ledger, so they are dated by the session's last update.
+        // Desktop credits: keyed by UUIDv7 rootRequestId in `session_usage.credit_json`.
+        var dbRequestIDs = Set<String>()
         if FileManager.default.fileExists(atPath: database.path) {
             let reader = try SQLiteReader.open(database.path)
             try reader.queryRows("""
@@ -67,13 +74,96 @@ public struct WorkBuddyProvider: AgentProvider {
                 """) { stmt in
                 guard let raw = SQLiteReader.columnString(stmt, 1),
                       let ledger = JSONCoding.decode(Data(raw.utf8)) else { return }
-                let credits = ledger.values.compactMap { $0 as? NSNumber }.reduce(0) { $0 + $1.doubleValue }
-                guard credits > 0 else { return }
-                events.append(UsageEvent(date: SQLiteReader.columnDate(stmt, 0) ?? .distantPast, credits: credits))
+                let fallbackDate = SQLiteReader.columnDate(stmt, 0) ?? .distantPast
+                for (key, value) in ledger {
+                    let rid = key.trimmingCharacters(in: .whitespaces).lowercased()
+                    dbRequestIDs.insert(rid)
+                    guard let credits = (value as? NSNumber)?.doubleValue, credits > 0 else { continue }
+                    let date = Self.uuidv7Date(rid) ?? fallbackDate
+                    events.append(UsageEvent(date: date, credits: credits))
+                }
             }
         }
 
-        return UsageReport(events: events, notes: ["token 按每次模型响应记录", "积分按会话的最后更新时间归档"])
+        // CLI credits: read-only scan of `~/.codebuddy/logs/**/*.log`, deduplicated against DB IDs & rotated logs.
+        var liveLogPaths = Set<String>()
+        var seenLogKeys = Set<String>()
+        if let enumerator = FileManager.default.enumerator(at: cliLogs, includingPropertiesForKeys: nil) {
+            for case let url as URL in enumerator where url.pathExtension == "log" {
+                liveLogPaths.insert(url.path)
+                let entries = ScanCache.shared.codeBuddyCredits(for: url, loader: Self.readCodeBuddyCreditLog)
+                for entry in entries {
+                    guard !entry.rid.isEmpty, entry.credit > 0, !dbRequestIDs.contains(entry.rid) else { continue }
+                    let dedupKey = "\(entry.tsBracket)|\(entry.pid)|\(entry.rid)|\(entry.creditStr)"
+                    guard seenLogKeys.insert(dedupKey).inserted else { continue }
+                    let date = Self.uuidv7Date(entry.rid) ?? Date(timeIntervalSince1970: entry.fallbackDate)
+                    events.append(UsageEvent(date: date, credits: entry.credit))
+                }
+            }
+        }
+        ScanCache.shared.pruneCodeBuddyLogs(under: cliLogs.path, keeping: liveLogPaths)
+        ScanCache.shared.flushIfDirty()
+
+        return UsageReport(events: events, notes: ["合并读取 WorkBuddy 桌面端与 CodeBuddy CLI 记录", "积分按请求 UUIDv7 时间戳归档（含桌面端库与 CLI 日志）"])
+    }
+
+    static func uuidv7Date(_ raw: String) -> Date? {
+        let hex = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().replacingOccurrences(of: "-", with: "")
+        guard hex.count == 32 else { return nil }
+        for byte in hex.utf8 {
+            let isHex = (byte >= 0x30 && byte <= 0x39) || (byte >= 0x61 && byte <= 0x66)
+            if !isHex { return nil }
+        }
+        let versionIndex = hex.index(hex.startIndex, offsetBy: 12)
+        guard hex[versionIndex] == "7" else { return nil }
+        let tsHex = String(hex.prefix(12))
+        guard let ms = UInt64(tsHex, radix: 16),
+              ms >= 1_577_836_800_000,
+              ms < 4_102_444_800_000 else { return nil }
+        return Date(timeIntervalSince1970: Double(ms) / 1000.0)
+    }
+
+    private static func valueAfter(_ prefix: String, in line: String, stopAt: Set<Character>) -> String? {
+        guard let range = line.range(of: prefix) else { return nil }
+        let tail = line[range.upperBound...]
+        let end = tail.firstIndex(where: { stopAt.contains($0) }) ?? tail.endIndex
+        let val = String(tail[..<end]).trimmingCharacters(in: .whitespaces)
+        return val.isEmpty ? nil : val
+    }
+
+    private static func readCodeBuddyCreditLog(_ url: URL, stamp: FileStamp) throws -> [StoredCodeBuddyCredit] {
+        var entries: [StoredCodeBuddyCredit] = []
+        let stopCommaOrWS: Set<Character> = [",", " ", "\t", "\r", "\n"]
+        let stopBracket: Set<Character> = ["]"]
+        try MappedLineScanner.scan(url: url, byteLimit: 128 << 20) { line in
+            guard rawBufferContains(line, creditLogMarker),
+                  rawBufferContains(line, responseDoneMarker),
+                  let text = String(bytes: line, encoding: .utf8)
+            else { return true }
+            let tsBracket: String
+            if let open = text.firstIndex(of: "["),
+               let close = text[text.index(after: open)...].firstIndex(of: "]") {
+                tsBracket = text[text.index(after: open)..<close].trimmingCharacters(in: .whitespaces)
+            } else {
+                tsBracket = ""
+            }
+            let pid = valueAfter("[pid=", in: text, stopAt: stopBracket) ?? ""
+            guard let ridRaw = valueAfter("rootRequestId=", in: text, stopAt: stopCommaOrWS),
+                  let creditStr = valueAfter("credit=", in: text, stopAt: stopCommaOrWS),
+                  let credit = Double(creditStr),
+                  credit > 0
+            else { return true }
+            entries.append(StoredCodeBuddyCredit(
+                tsBracket: tsBracket,
+                pid: pid,
+                rid: ridRaw.lowercased(),
+                creditStr: creditStr,
+                credit: credit,
+                fallbackDate: stamp.mtimeSec
+            ))
+            return true
+        }
+        return entries
     }
 
     private static func readTranscript(_ url: URL) throws -> [UsageEvent] {

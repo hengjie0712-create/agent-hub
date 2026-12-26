@@ -1,0 +1,62 @@
+{
+  "schema_version": 1,
+  "id": "ollama",
+  "name": "Ollama (本地模型)",
+  "short": "Ollama",
+  "bundle_id": "com.electron.ollama",
+  "color": "#0f766e",
+  "default_role": "本地零成本对话与记忆反思",
+  "default_dormant": false,
+  "tier_override": null,
+  "install_hint": "brew install ollama && ollama pull qwen2.5-coder:7b",
+  "order": 110,
+  "specialty_ranks": {
+    "draft": 5,
+    "general": 10
+  },
+  "discovery": {
+    "binary": "ollama",
+    "fallback_paths": ["/opt/homebrew/bin/ollama", "/usr/local/bin/ollama"],
+    "needs_setup_check": null
+  },
+  "probe": {
+    "version_args": ["--version"],
+    "capabilities": ["invoke", "local_offline"]
+  },
+  "quota": {
+    "type": "none",
+    "presets": []
+  },
+  "usage": {
+    "source": "none",
+    "globs": [],
+    "token_mapping": {
+      "input_excludes_cache": true,
+      "reasoning_in_output": false
+    }
+  },
+  "models": {
+    "source": "static",
+    "default_model": "qwen2.5-coder:7b",
+    "default_effort": "",
+    "efforts": [],
+    "options": [
+      {"id": "qwen2.5-coder:7b", "label": "qwen2.5-coder:7b", "efforts": []},
+      {"id": "llama3.2:latest", "label": "llama3.2:latest", "efforts": []},
+      {"id": "gemma3:4b", "label": "gemma3:4b", "efforts": []}
+    ]
+  },
+  "invoke": {
+    "adapter": "declarative",
+    "stream_format": "text",
+    "base_args": ["run", "{model}", "{prompt}"],
+    "model_flag": null,
+    "effort_flag": null,
+    "cwd_flag": null,
+    "readonly_args": [],
+    "readonly_tools_args": [],
+    "write_args": [],
+    "prompt_mode": "template",
+    "env_allowlist": []
+  }
+}

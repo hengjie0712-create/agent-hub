@@ -18,21 +18,93 @@ public struct AntigravityProvider: AgentProvider {
         home.appendingPathComponent(".gemini/antigravity/conversation_summaries.db")
     }
 
+    private var annotationsDir: URL {
+        home.appendingPathComponent(".gemini/antigravity/annotations", isDirectory: true)
+    }
+
     private var conversations: URL {
         home.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true)
     }
 
+    private static let pbtxtQuotedRegex = try? NSRegularExpression(pattern: #""(?:\\.|[^"\\])*""#)
+    private static let pbtxtArchivedRegex = try? NSRegularExpression(
+        pattern: #"(?:^|\s)archived\s*:\s*(?:true|1)(?=\s|$)"#,
+        options: [.caseInsensitive]
+    )
+
+    private func loadArchivedIDs(using reader: SQLiteReader) -> Set<String> {
+        var seenAnn = Set<String>()
+        var archived = Set<String>()
+        let fm = FileManager.default
+        if let files = try? fm.contentsOfDirectory(
+            at: annotationsDir,
+            includingPropertiesForKeys: nil,
+            options: [.skipsHiddenFiles]
+        ) {
+            for file in files where file.pathExtension == "pbtxt" {
+                let cid = file.deletingPathExtension().lastPathComponent
+                    .trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !cid.isEmpty else { continue }
+                seenAnn.insert(cid)
+                guard let raw = try? String(contentsOf: file, encoding: .utf8) else { continue }
+                let fullRange = NSRange(raw.startIndex..<raw.endIndex, in: raw)
+                let stripped = Self.pbtxtQuotedRegex?.stringByReplacingMatches(
+                    in: raw, options: [], range: fullRange, withTemplate: "\"\""
+                ) ?? raw
+                let strippedRange = NSRange(stripped.startIndex..<stripped.endIndex, in: stripped)
+                if let match = Self.pbtxtArchivedRegex?.firstMatch(in: stripped, options: [], range: strippedRange),
+                   match.range.location != NSNotFound {
+                    archived.insert(cid)
+                }
+            }
+        }
+
+        var hasFTS = false
+        try? reader.queryRows(
+            "select 1 from sqlite_master where type = 'table' and name = 'conversations_fts' limit 1"
+        ) { _ in hasFTS = true }
+        if hasFTS {
+            try? reader.queryRows(
+                "select conversation_id from conversations_fts where chunk_index = -1 and archived = 1"
+            ) { stmt in
+                if let cid = SQLiteReader.columnString(stmt, 0)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                   !cid.isEmpty, !seenAnn.contains(cid) {
+                    archived.insert(cid)
+                }
+            }
+        }
+        return archived
+    }
+
     public func loadSessions(limit: Int) throws -> [AgentSession] {
         let reader = try SQLiteReader.open(database.path)
+        var columns = Set<String>()
+        try? reader.queryRows("pragma table_info(conversation_summaries)") { stmt in
+            if let name = SQLiteReader.columnString(stmt, 1) {
+                columns.insert(name)
+            }
+        }
+        var whereClauses = [
+            "coalesce(parent_conversation_id, '') = ''",
+            "coalesce(nesting_depth, 0) = 0"
+        ]
+        if columns.contains("killed") {
+            whereClauses.append("coalesce(killed, 0) = 0")
+        }
+        if columns.contains("archived") {
+            whereClauses.append("coalesce(archived, 0) = 0")
+        }
+        let archivedIDs = loadArchivedIDs(using: reader)
+        let cap = max(limit, 1)
         var sessions: [AgentSession] = []
         try reader.queryRows("""
             select conversation_id, title, preview, last_modified_time, status, not_fully_idle, workspace_uris
             from conversation_summaries
-            where coalesce(parent_conversation_id, '') = '' and coalesce(nesting_depth, 0) = 0
+            where \(whereClauses.joined(separator: " and "))
             order by last_modified_time desc
-            limit \(max(limit, 1))
             """) { stmt in
-            guard let id = SQLiteReader.columnString(stmt, 0) else { return }
+            if sessions.count >= cap { return }
+            guard let id = SQLiteReader.columnString(stmt, 0), !archivedIDs.contains(id) else { return }
             let title = nonEmpty(SQLiteReader.columnString(stmt, 1))
                 ?? firstLine(of: SQLiteReader.columnString(stmt, 2) ?? "")
                 ?? "无标题"

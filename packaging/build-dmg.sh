@@ -37,7 +37,15 @@ mkdir -p "$STAGE_DIR" "$DMG_ROOT" dist
 echo "[1/4] Building Universal Binary (arm64 + x86_64) for v${VERSION}..."
 swift build -c release --arch arm64 --arch x86_64 --scratch-path "$BUILD_DIR"
 
-BINARY="$(find "$BUILD_DIR" -type f -path '*Products/Release/AgentHub' -perm -111 | head -n 1)"
+BIN_DIR="$(swift build -c release --arch arm64 --arch x86_64 --scratch-path "$BUILD_DIR" --show-bin-path 2>/dev/null | tail -n 1 || true)"
+BINARY=""
+if [ -n "$BIN_DIR" ] && [ -x "$BIN_DIR/AgentHub" ]; then
+  BINARY="$BIN_DIR/AgentHub"
+elif [ -x "$BUILD_DIR/release/AgentHub" ]; then
+  BINARY="$BUILD_DIR/release/AgentHub"
+else
+  BINARY="$(find "$BUILD_DIR" -type f \( -path '*Products/Release/AgentHub' -o -path '*/release/AgentHub' \) -perm -111 | head -n 1)"
+fi
 if [ -z "$BINARY" ]; then
   echo "error: built Universal AgentHub binary not found under $BUILD_DIR" >&2
   exit 1
@@ -59,6 +67,9 @@ cp "$PLIST" "$APP_BUNDLE/Contents/Info.plist"
 if [ -f "$ICON_OUT" ]; then
   cp "$ICON_OUT" "$APP_BUNDLE/Contents/Resources/AppIcon.icns"
 fi
+if [ -f "packaging/pet-nest.png" ]; then
+  cp "packaging/pet-nest.png" "$APP_BUNDLE/Contents/Resources/pet-nest.png"
+fi
 if [ -d hub ]; then
   cp -R hub "$APP_BUNDLE/Contents/Resources/hub"
   find "$APP_BUNDLE/Contents/Resources/hub" -name "__pycache__" -type d -exec rm -rf {} + 2>/dev/null || true
@@ -67,13 +78,26 @@ fi
 if [ -d providers ]; then
   cp -R providers "$APP_BUNDLE/Contents/Resources/providers"
 fi
+if [ -f VERSION ]; then
+  cp VERSION "$APP_BUNDLE/Contents/Resources/VERSION"
+fi
+if [ -n "${AGENTHUB_BUNDLE_PYTHON_DIR:-}" ] && [ -x "${AGENTHUB_BUNDLE_PYTHON_DIR}/bin/python3" ]; then
+  rm -rf "$APP_BUNDLE/Contents/Resources/python"
+  cp -R "${AGENTHUB_BUNDLE_PYTHON_DIR}" "$APP_BUNDLE/Contents/Resources/python"
+fi
 printf 'APPL????' > "$APP_BUNDLE/Contents/PkgInfo"
 
-if [ "$SIGN_ID" = "-" ]; then
-  codesign --force --sign - "$APP_BUNDLE"
-else
-  codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
-fi
+case "$SIGN_ID" in
+  "-")
+    codesign --force --sign - "$APP_BUNDLE"
+    ;;
+  "Developer ID Application:"*)
+    codesign --force --deep --options runtime --timestamp --sign "$SIGN_ID" "$APP_BUNDLE"
+    ;;
+  *)
+    codesign --force --deep --sign "$SIGN_ID" "$APP_BUNDLE"
+    ;;
+esac
 
 echo "[3/4] Staging DMG contents..."
 cp -R "$APP_BUNDLE" "$DMG_ROOT/AgentHub.app"
@@ -110,11 +134,29 @@ if [ -n "$NOTARY_PROFILE" ] && [ "$SIGN_ID" != "-" ]; then
 fi
 
 SHA256="$(shasum -a 256 "$DMG_OUT" | awk '{print $1}')"
+DMG_BYTES="$(stat -f%z "$DMG_OUT" 2>/dev/null || wc -c < "$DMG_OUT" | tr -d ' ')"
 echo "${SHA256}  $(basename "$DMG_OUT")" > "$SHA_OUT"
+
+# Emit Sparkle-ready appcast item snippet for automated release publishing.
+APPCAST_SNIPPET="dist/appcast-snippet.xml"
+BUILD_NUM="$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$PLIST" 2>/dev/null || echo '1')"
+PUB_DATE="$(LC_ALL=C date -u '+%a, %d %b %Y %H:%M:%S +0000')"
+cat > "$APPCAST_SNIPPET" <<APPCAST_EOF
+<item>
+  <title>Agent Hub v${VERSION}</title>
+  <pubDate>${PUB_DATE}</pubDate>
+  <sparkle:version>${BUILD_NUM}</sparkle:version>
+  <sparkle:shortVersionString>${VERSION}</sparkle:shortVersionString>
+  <sparkle:minimumSystemVersion>14.0</sparkle:minimumSystemVersion>
+  <enclosure url="https://github.com/hengjie0712-create/agent-hub/releases/download/v${VERSION}/$(basename "$DMG_OUT")" length="${DMG_BYTES}" type="application/octet-stream" />
+  <!-- sha256: ${SHA256} -->
+</item>
+APPCAST_EOF
 echo ""
 echo "Built DMG:   $DMG_OUT ($(du -h "$DMG_OUT" | awk '{print $1}'))"
 echo "SHA256:      $SHA256"
 echo "Checksum:    $SHA_OUT"
+echo "Appcast:     $APPCAST_SNIPPET"
 if [ "$SIGN_ID" = "-" ]; then
   echo "Signing:     ad-hoc (set AGENTHUB_SIGN_IDENTITY & AGENTHUB_NOTARY_PROFILE for Developer ID notarization)"
 fi

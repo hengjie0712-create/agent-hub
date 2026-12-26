@@ -37,9 +37,9 @@
   "quota": {
     "type": "plan",
     "presets": [
-      {"id": "lite-14e", "label": "轻量 14亿/周", "unit": "tokens", "period": "week", "limit": 1400000000},
-      {"id": "std-28e", "label": "Coding Plan 标准 28亿/周", "unit": "tokens", "period": "week", "limit": 2800000000, "default": true},
-      {"id": "max-60e", "label": "Max 60亿/周", "unit": "tokens", "period": "week", "limit": 6000000000}
+      {"id": "lite-14e", "label": "Coding Plan Lite · 5h/周", "unit": "tokens", "period": "week", "limit": 120000000, "five_hour_limit": 15000000, "meter": "weighted_tokens", "tier": "lite"},
+      {"id": "std-28e", "label": "Coding Plan Pro · 5h/周", "unit": "tokens", "period": "week", "limit": 450000000, "five_hour_limit": 60000000, "meter": "weighted_tokens", "tier": "pro", "default": true},
+      {"id": "max-60e", "label": "Coding Plan Max · 5h/周", "unit": "tokens", "period": "week", "limit": 1500000000, "five_hour_limit": 200000000, "meter": "weighted_tokens", "tier": "max"}
     ]
   },
   "usage": {

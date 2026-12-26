@@ -37,9 +37,11 @@
   "quota": {
     "type": "plan",
     "presets": [
-      {"id": "std-1000", "label": "1000 积分包", "unit": "credits", "period": "month", "limit": 1000.0},
-      {"id": "pro-2000", "label": "2000 积分包", "unit": "credits", "period": "month", "limit": 2000.0, "default": true},
-      {"id": "max-5000", "label": "5000 积分包", "unit": "credits", "period": "month", "limit": 5000.0}
+      {"id": "std-1000", "label": "1,000 积分/月", "unit": "credits", "period": "month", "limit": 1000.0, "window_mode": "calendar_month"},
+      {"id": "pro-2000", "label": "2,000 积分/月", "unit": "credits", "period": "month", "limit": 2000.0, "window_mode": "calendar_month"},
+      {"id": "max-5000", "label": "5,000 积分/月", "unit": "credits", "period": "month", "limit": 5000.0, "default": true, "window_mode": "calendar_month"},
+      {"id": "ultra-10000", "label": "10,000 积分/月", "unit": "credits", "period": "month", "limit": 10000.0, "window_mode": "calendar_month"},
+      {"id": "ent-20000", "label": "20,000 积分/月", "unit": "credits", "period": "month", "limit": 20000.0, "window_mode": "calendar_month"}
     ]
   },
   "usage": {
@@ -61,6 +63,7 @@
       {"id": "glm-5.3-flash", "label": "glm-5.3-flash", "efforts": ["low", "medium", "high", "xhigh", "max"]},
       {"id": "kimi-k3.1-pro", "label": "kimi-k3.1-pro", "efforts": ["low", "medium", "high", "xhigh", "max"]},
       {"id": "kimi-k3-2", "label": "kimi-k3-2", "efforts": ["low", "medium", "high", "xhigh", "max"]},
+      {"id": "kimi-k3.2-flash", "label": "kimi-k3.2-flash", "efforts": ["low", "medium", "high", "xhigh", "max"]},
       {"id": "minimax-m4", "label": "minimax-m4", "efforts": ["low", "medium", "high", "xhigh", "max"]},
       {"id": "deepseek-v4-pro", "label": "deepseek-v4-pro", "efforts": ["low", "medium", "high", "xhigh", "max"]},
       {"id": "deepseek-v4.1-flash", "label": "deepseek-v4.1-flash", "efforts": ["low", "medium", "high", "xhigh", "max"]},
@@ -79,7 +82,7 @@
     "cwd_flag": null,
     "readonly_args": ["--max-turns", "8"],
     "readonly_tools_args": ["--tools", "Read,Glob,Grep"],
-    "write_args": ["--permission-mode", "acceptEdits"],
+    "write_args": ["--permission-mode", "bypassPermissions"],
     "prompt_mode": "arg",
     "env_allowlist": []
   }

@@ -1,11 +1,19 @@
-# Agent Hub v0.8.1 使用说明书
+# Agent Hub v0.9.0 使用说明书
 
-> 面向 **macOS 14+ / Antigravity** 开发者的本地多 AI Agent **可观测与受控协同驾驶舱**：一套轻量离线应用，统一纳管国产与全球编码 Agent 舰队、实时配额、消耗节奏、异步 MCP 调度、上下文看门狗交接与隔离 Git Worktree 交付闭环。
+> 面向 **macOS 14+ / Antigravity** 开发者的本地多 AI Agent **桌面精灵伴侣 + 可观测与受控协同驾驶舱**：单击桌宠即可轻聊或甩出低成本后台慢跑任务，并基于脱敏的跨工具聊天记忆获得定期主动反馈；菜单栏图标继续承载 `总览 / 会话 / 用量` 监控与双栏工作台。
 
 ---
 
+### v0.9.0 新增：桌面精灵伴侣、跨工具记忆主动反馈与工程化加固
+- **桌宠职责拆分（单击轻聊 vs 菜单栏监控）**：
+  - **单击桌面精灵**：弹出原生毛玻璃 **`Companion 伴侣浮窗`**（`对话 / 洞察 / 设置`），支持中文输入法、钉住不自动收起、**省钱自动路由**（优先本地 `Ollama` 或 Flash 档位并带每日预算硬顶）、`轻聊 / 后台慢跑 / 循环` 模式无缝切换，后台任务完成后自动冒泡汇报。
+  - **菜单栏图标**：保留 `总览 / 会话 / 用量` 只读监控面板；双击桌宠仍打开双栏工作台。
+- **跨 Agent 脱敏记忆与主动反思**：后台增量只读索引 Antigravity / Claude / Codex / WorkBuddy / ZCode / MiniMax / Qoder / Hub 历史记录（SQLite FTS5 + `redact_secrets` 脱敏 + 按 Agent 隐私开关与项目排除），定期产出 4 类主动洞察（`遗忘线头` / `重复踩坑` / `成本优化` / `跨工具关联`），支持全屏勿扰、每日上限、`👍 / 少推` 偏好收敛与一键「交给后台跑」。
+- **工程化加固**：单一 `VERSION` 源、轮转脱敏日志（`~/Library/Logs/AgentHub/daemon.log`）、一键导出诊断包（`agenthub diagnostics --export`）、`schema_migrations` 迁移表与锁重试、`runtime.json` 版本校验重启与端口冲突回退、可选内置独立 Python 运行时（`AGENTHUB_BUNDLE_PYTHON_DIR`）、开机自启（`SMAppService`）、自定义全局快捷键、Sparkle `appcast-snippet.xml` 与 Python↔Swift `--contract-test` 契约测试。
+- **CLI 新命令**：`agenthub companion ask|bg|economy|threads`、`agenthub memory index|search|clear`、`agenthub proactive run|list`、`agenthub diagnostics [--export]`。
+
 ### v0.8.1 新增：看门狗降噪调优、Cockpit 链路梳理与成员专属角色指导
-- **看门狗活跃置顶与自动归档**：按「活跃中 → 最近对话时间」排序，默认仅展示最近 5 个窗口（其余折叠）；超过 `3` 天（可调 `1–30` 天）无新对话自动归档并停止追踪/压缩；默认阈值调优为 **`黄灯 450K / 红灯 650K`**，仅在红灯时触发系统提醒与后台自动压缩（可通过 `agenthub watchdog config --archive-days N` 或 Cockpit `⚙ 设置` 修改）。
+- **看门狗活跃置顶与自动归档**：按「活跃中 → 最近对话时间」排序，默认仅展示最近 3 个窗口（其余折叠）；超过 `3` 天（可调 `1–30` 天）无新对话自动归档并停止追踪/压缩；默认阈值调优为 **`黄灯 300K / 红灯 400K`**，仅在红灯时触发系统提醒与后台自动压缩（可通过 `agenthub watchdog config --archive-days N` 或 Cockpit `⚙ 设置` 修改）。
 - **概览 ↔ 消息板链路清晰化**：顶栏移除任务切换器，页头按当前标签动态显示；概览展示「看门狗 + 最近调度任务 + 团队速览」，点击任意任务卡片直达消息板，并在消息板顶部固定上下文条（含任务下拉切换器、进度与原始指令预览）。
 - **可折叠 `COMMAND CORE` 与增强 `ACTIVE FLEET` 侧栏**：`COMMAND CORE` 支持折叠记忆；主力成员卡直接展示模型/强度、角色、官方/估算口径微标、今日/7天用量与 `MD` 专属指导标记。
 - **成员专属角色预设与 Markdown 指导**：在 `成员` 页提供 8 个预设角色标签、自定义角色名与 Markdown 指导编辑器/预览，保存至 `budgets.system_prompt` 并在调度该成员时自动前置注入（不影响后台看门狗压缩器）。
@@ -260,7 +268,7 @@ agenthub run --agent auto --task-type frontend --mode readonly "评审 UI 交互
 | `provider` | 管理声明式插件（`list` / `validate` / `init`） | `agenthub provider init mybot --binary mybot` |
 | `worktree` | 管理隔离工作树（`list` / `diff` / `merge` / `discard` / `prune`） | `agenthub worktree merge wt_xxx --squash` |
 | `run` | 同步执行单任务并写入 `hub.db`（供 `/swarm` 并行调用） | `agenthub run --agent codex "总结目录结构"` |
-| `models` | 查看或设置各 Agent 默认模型规格 | `agenthub models set zcode GLM-5.3$high` |
+| `models` | 查看或设置各 Agent 默认模型规格（MiniMax 支持 `+advisor` / `--advisor` 顾问模式） | `agenthub models set minimax "minimax/DeepSeek-Flash$xhigh+minimax/MiniMax-M4"` |
 | `roundtable` | 发起多 Agent 多轮圆桌共创 | `agenthub roundtable --title "方案" --topic "重构策略" --rounds 2` |
 | `dispatch` | 派发单/多 Agent 任务 | `agenthub dispatch --title "审查" --agents zcode,codex --prompt "..."` |
 | `runs` | 查看历史任务列表或指定任务详情 | `agenthub runs run_xxxxxxxxxx --json` |
