@@ -7,6 +7,10 @@ on:
     branches: [main]
   workflow_dispatch:
 
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
 jobs:
   python-tests:
     name: Python tests & headless packaging (Ubuntu)
@@ -77,7 +81,11 @@ jobs:
   swift-macos:
     name: Swift build & golden tests (macOS)
     runs-on: macos-15
-    timeout-minutes: 25
+    timeout-minutes: 20
+    env:
+      AGENTHUB_DISABLE_WATCHDOG: "1"
+      AGENTHUB_DISABLE_OSASCRIPT: "1"
+      AGENTHUB_DISABLE_OPEN_APP: "1"
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -87,11 +95,14 @@ jobs:
           python3 --version
           swift --version
 
-      - name: Generate provider registry
-        run: python3 scripts/generate-provider-registry.py
+      - name: Generate provider registry & validate
+        run: |
+          python3 scripts/generate-provider-registry.py
+          python3 -m hub provider validate
 
       - name: Build Swift app and run golden + contract tests
         run: |
           python3 scripts/test-hub.py --dump-contract /tmp/agenthub-contract.json
           ./build.sh --run --golden-test tests/fixtures/golden
           ./build.sh --run --contract-test /tmp/agenthub-contract.json
+          rm -f /tmp/agenthub-contract.json

@@ -2,6 +2,12 @@
 
 All notable changes to Agent Hub are documented in this file.
 
+## [0.10.1] - 2026-12-26
+
+### Fixed
+- **Bilingual Dynamic Tab Header (`EN / ZH`)** (`hub/web/assets/i18n.js`, `hub/web/assets/ui.js`): `renderHeaderMeta` now resolves `#swarm-title` via `AgentHubI18n.t(...)` for all 4 Cockpit tabs so switching to English updates the main header cleanly (fixing the Playwright E2E assertion).
+- **CI Concurrency & macOS Headless Hygiene** (`.github/workflows/ci.yml`): Added `concurrency` cancel-in-progress, explicit headless env vars (`AGENTHUB_DISABLE_WATCHDOG/OSASCRIPT/OPEN_APP=1`) and `provider validate` + temp cleanup to the `swift-macos` job.
+
 ## [0.10.0] - 2026-12-26
 
 ### Added

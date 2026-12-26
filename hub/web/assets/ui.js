@@ -299,12 +299,13 @@ window.AgentHubUI = (function () {
     const pillsEl = document.getElementById('swarm-head-pills');
     const parts = [];
 
+    const tr = (k, fb) => (window.AgentHubI18n ? window.AgentHubI18n.t(k, fb) : fb);
     if (state.activeTab === 'overview') {
-      if (titleEl) titleEl.textContent = '舰队总控概览';
+      if (titleEl) titleEl.textContent = tr('hdr_overview', '舰队总控概览');
       if (ov.readyExternalCount != null) parts.push(`<span class="pill ready">就绪 ${ov.readyExternalCount} 个 CLI</span>`);
       if ((ov.activeRunsCount || 0) > 0) parts.push(`<span class="pill running">执行中 ${ov.activeRunsCount}</span>`);
     } else if (state.activeTab === 'board') {
-      if (titleEl) titleEl.textContent = '任务消息板';
+      if (titleEl) titleEl.textContent = tr('hdr_board', '任务消息板');
       if (run) {
         const prof = run.execution_profile || 'standard';
         if (prof !== 'standard') parts.push(`<span class="pill profile">${esc(PROFILE_LABEL[prof] || prof)}</span>`);
@@ -312,7 +313,7 @@ window.AgentHubUI = (function () {
       }
     } else if (state.activeTab === 'members') {
       const a = getAgent(state, state.selectedAgentId);
-      if (titleEl) titleEl.textContent = a ? `成员配置 · ${a.name}` : '舰队成员';
+      if (titleEl) titleEl.textContent = a ? `${tr('hdr_member_prefix', '成员配置 · ')}${a.name}` : tr('hdr_members', '舰队成员');
       if (a) {
         const tier = agentTier(a);
         const st = a.activeRunCount > 0 ? 'running' : (a.budget?.cooldown_active ? 'cooldown' : (tier === 'uninstalled' ? 'uninstalled' : (tier === 'dormant' ? 'dormant' : (a.health?.status || 'ready'))));
@@ -320,7 +321,7 @@ window.AgentHubUI = (function () {
         parts.push(`<span class="pill dormant">${esc(TIER_LABEL[tier] || tier)}</span>`);
       }
     } else if (state.activeTab === 'topology') {
-      if (titleEl) titleEl.textContent = '舰队拓扑关系图';
+      if (titleEl) titleEl.textContent = tr('hdr_topology', '舰队拓扑关系图');
       if (ov.readyExternalCount != null) parts.push(`<span class="pill ready">就绪 ${ov.readyExternalCount}</span>`);
       if ((ov.activeRunsCount || 0) > 0) parts.push(`<span class="pill running">活跃任务 ${ov.activeRunsCount}</span>`);
     }

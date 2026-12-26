@@ -488,7 +488,7 @@ def test_http_api_and_cli() -> None:
                     assert "EventSource" in js and "X-AgentHub-Token" in js
                 with urllib.request.urlopen(f"{base}/api/health", timeout=5) as resp:
                     data = json.loads(resp.read().decode("utf-8"))
-                    assert data["ok"] is True and data["version"] == "0.10.0" and data["service"] == "agent-hub", data
+                    assert data["ok"] is True and data["version"] == "0.10.1" and data["service"] == "agent-hub", data
                 with urllib.request.urlopen(f"{base}/assets/markdown.js", timeout=5) as resp:
                     assert "AgentHubMD" in resp.read().decode("utf-8")
                 with urllib.request.urlopen(f"{base}/assets/topology.js", timeout=5) as resp:
@@ -2120,7 +2120,7 @@ def test_v09_logging_migrations_and_runtime() -> None:
     from hub.logging_util import collect_diagnostics, export_diagnostics_file, get_logger, log_file_path, redact_log_text
     from hub.server import HubHandler, HubHTTPServer, get_or_create_auth_token, runtime_info_path
 
-    assert VERSION == "0.10.0", VERSION
+    assert VERSION == "0.10.1", VERSION
     assert "[REDACTED_API_KEY]" in redact_log_text("key sk-1234567890abcdefghijklmnop failed")
     with tempfile.TemporaryDirectory(prefix="agenthub_v09_log_") as tmp:
         with patch.dict(os.environ, {"AGENTHUB_DATA_DIR": tmp, "AGENTHUB_DISABLE_WATCHDOG": "1", "AGENTHUB_DISABLE_PROACTIVE": "1"}):
@@ -2148,7 +2148,7 @@ def test_v09_logging_migrations_and_runtime() -> None:
             assert "abcdefghijklmno" not in log_text, log_text
 
             diag = collect_diagnostics(db=db_file)
-            assert diag["version"] == "0.10.0" and diag["dbCounts"]["schema_migrations"] == 5
+            assert diag["version"] == "0.10.1" and diag["dbCounts"]["schema_migrations"] == 5
             exp = export_diagnostics_file(db=db_file)
             assert exp["ok"] is True and Path(exp["path"]).is_file()
 
@@ -2157,7 +2157,7 @@ def test_v09_logging_migrations_and_runtime() -> None:
             rt_path = runtime_info_path()
             assert rt_path.is_file()
             rt = json.loads(rt_path.read_text(encoding="utf-8"))
-            assert rt["version"] == "0.10.0" and rt["pid"] == os.getpid()
+            assert rt["version"] == "0.10.1" and rt["pid"] == os.getpid()
             port = server.server_address[1]
             token = get_or_create_auth_token()
             threading.Thread(target=server.serve_forever, daemon=True).start()
@@ -2170,7 +2170,7 @@ def test_v09_logging_migrations_and_runtime() -> None:
                     assert he.code == 401
                 with urllib.request.urlopen(urllib.request.Request(f"{base}/api/diagnostics", headers={"X-AgentHub-Token": token}), timeout=5) as resp:
                     d = json.loads(resp.read().decode("utf-8"))
-                    assert d["version"] == "0.10.0"
+                    assert d["version"] == "0.10.1"
             finally:
                 server.shutdown()
                 server.server_close()
@@ -2815,7 +2815,7 @@ def test_v010_manifest_v2_acp_and_verifier() -> None:
 
             # 5) Packaging + Bilingual Web Cockpit HTTP smoke test
             pyproj = (ROOT / "pyproject.toml").read_text(encoding="utf-8")
-            assert 'version = "0.10.0"' in pyproj and 'agenthub = "hub.cli:main"' in pyproj and 'dependencies = []' in pyproj
+            assert 'version = "0.10.1"' in pyproj and 'agenthub = "hub.cli:main"' in pyproj and 'dependencies = []' in pyproj
             server = HubHTTPServer(("127.0.0.1", 0), HubHandler)
             t = threading.Thread(target=server.serve_forever, daemon=True)
             t.start()
@@ -2872,7 +2872,7 @@ def main() -> int:
     test_v09_companion_economy_memory_proactive()
     test_v091_trust_reliability_hardening()
     test_v010_manifest_v2_acp_and_verifier()
-    print("ALL v0.10.0 TESTS PASSED")
+    print("ALL v0.10.1 TESTS PASSED")
     return 0
 
 

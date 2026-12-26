@@ -1,4 +1,4 @@
-# Agent Hub (`v0.10.0`)
+# Agent Hub (`v0.10.1`)
 
 **English** | [中文](README.md)
 
@@ -6,7 +6,12 @@
 
 Unify **11 local AI Agent CLIs** (built-in: Antigravity, ZCode, WorkBuddy, MiniMax Code, Codex, Claude Code, Qoder; declarative ecosystem: OpenCode, Gemini CLI, Aider, Ollama) behind one honest contract: strict agent selection, Git worktree isolation, independent verification gates, adaptive timeouts, cost/quota telemetry, and hot-reloadable Manifest v2 + ACP v1 providers.
 
-## Highlights in `v0.10.0`
+## Highlights in `v0.10.1`
+
+- **Bilingual Dynamic Header (`EN / ZH`)**: Fixed `renderHeaderMeta` to honor `AgentHubI18n` across all 4 Cockpit tabs (verified via Playwright Chromium E2E).
+- **CI Hygiene**: Added workflow concurrency deduplication and headless env guards on `macos-15`.
+
+## Previous Highlights (`v0.10.0`)
 
 - **Provider Protocol v2 + ACP v1 Pilot**: Structured `capabilities` declarations (`readonly`/`write`/`worktree`, streaming, cancel, session resume, tool control) plus a pure-stdlib JSON-RPC 2.0 ACP v1 stdio client (`hub/acp_client.py`). `providers/opencode.json` pilots hybrid ACP v1 with automatic fallback to declarative CLI invocation.
 - **Independent Verification Harness**: Add `--verify-cmd` or `--verify-agent` (strictly forbids self-approval: `reviewer != writer`) to `write`, `worktree`, and `loop` runs. Premature loop `stop_marker` exits are rejected until verification passes; `worktree merge --require-verified` blocks unverified branches.

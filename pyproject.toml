@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "agenthub-cli"
-version = "0.10.0"
+version = "0.10.1"
 description = "Zero-dependency local multi-CLI AI agent orchestrator with Manifest v2, ACP v1 transport, Git worktrees, independent verification harness, and MCP server."
 readme = "README.en.md"
 license = { text = "MIT" }

@@ -1,4 +1,4 @@
-# Agent Hub v0.10.0
+# Agent Hub v0.10.1
 
 [English](README.en.md) | **中文**
 
@@ -13,7 +13,13 @@ A lightweight **multi-CLI orchestrator + macOS Menu Bar / Dock Cockpit / Interac
   <img src="docs/assets/cockpit-dark.png" width="49%" alt="Agent Hub v0.8 Cockpit (Dark)" />
 </p>
 
-## What's New in v0.10.0
+## What's New in v0.10.1
+
+- **Bilingual Cockpit Header Fix (`Playwright E2E` green)**: `renderHeaderMeta` in `hub/web/assets/ui.js` now resolves dynamic tab headers via `AgentHubI18n.t(...)` across `EN` / `ZH` instead of overwriting `#swarm-title` with hardcoded Chinese.
+- **CI Concurrency & macOS Headless Hygiene**: Added `concurrency` cancel-in-progress and headless env guards (`AGENTHUB_DISABLE_WATCHDOG/OSASCRIPT/OPEN_APP=1`) plus `provider validate` and temp contract cleanup in `.github/workflows/ci.yml`.
+- **Homebrew Cask Checksum Note**: Updated `packaging/homebrew/Casks/agenthub.rb` metadata for `v0.10.1`.
+
+## Previous Highlights (v0.10.0)
 
 - **Provider Protocol v2 + ACP v1 Pilot** (`hub/providers.py`, `hub/acp_client.py`, `providers/opencode.json`): Structured `capabilities` declarations (`modes`, `transport`, streaming/cancel/resume/tool flags), a pure-stdlib JSON-RPC 2.0 ACP v1 stdio client with fail-closed `session/request_permission` handling (`readonly` always cancels), and seamless hybrid CLI fallback on older OpenCode binaries.
 - **Independent Verification Harness** (`hub/verifier.py`, `hub/worktree.py`, `hub/orchestrator.py`, `hub/longrun.py`): DB migration `5` adds `verify_cmd` and `verification_json` / `verification_status`. Enforces command & independent reviewer gates (`reviewer != writer`, strict `VERDICT: PASS`), rejects premature loop `stop_marker` exits until verification passes, and blocks unverified merges via `worktree merge --require-verified`.
@@ -93,7 +99,7 @@ A lightweight **multi-CLI orchestrator + macOS Menu Bar / Dock Cockpit / Interac
 Requirements: macOS 14+ (Sonoma or later) and Python 3.9+ (stdlib only; Xcode Command Line Tools required only when building from source).
 
 ### Option 1: Prebuilt Universal Binary DMG (`arm64` + `x86_64`)
-Download `AgentHub-0.10.0-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
+Download `AgentHub-0.10.1-universal.dmg` from [GitHub Releases](https://github.com/hengjie0712-create/agent-hub/releases), drag `AgentHub.app` to `/Applications`, and if macOS Gatekeeper blocks the first launch of the ad-hoc build:
 
 ```sh
 xattr -cr /Applications/AgentHub.app
